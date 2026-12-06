@@ -9,7 +9,7 @@
 # which does ship 3.15 wheels, but nothing has run this image on 3.15 yet, so Dependabot stays fenced off from 3.15 and newer in .github/dependabot.yml.
 # To move up: change this line, the helper in docker-compose.yml, that fence, PYTHON_VERSION in ops/lock_requirements.py and the python-version lines of
 # the jobs in .github/workflows/ci.yml together (tests check that they agree), re-lock, and run ops/test_container_live.py.
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
 # PYTHONDONTWRITEBYTECODE: nothing writes into the image while it runs (its filesystem is read-only); the bytecode is compiled once, below.
 ENV PYTHONDONTWRITEBYTECODE=1 \
