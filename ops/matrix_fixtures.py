@@ -20,9 +20,12 @@ matrix = importlib.import_module("app.matrix")
 LIVE_ROUTING = (2, 2, 2, 3, 7, 3, 7, 7)
 # The 64 bytes of that real answer, exactly as the matrix sent them. The 35 zero bytes after the eight outputs are the empty IP status and device name.
 REAL_REPLY = bytes.fromhex("a56c4000820101" + "00" * 9 + "5300" + "0202020307030707" + "00" * 35 + "4902" + "ae")
-# The live routing with only output 5 moved: every output of MAIN PC is right (and outputs 3, 4, 7, 8 are whatever they were).
-MAIN_ROUTING = (2, 2, 2, 3, 2, 3, 7, 7)
-BACKUP_ROUTING = (7, 7, 2, 3, 7, 5, 7, 7)
+# The owner's routings of 2026-11-24 ("MAIN now when pressed should be [2, 2, 2, 1, 2, 3, 2, 1]", BACKUP [7, 7, 7, 1, 7, 5, 7, 1]): every one of the eight outputs belongs to a preset.
+# 2026-12-08: output 8 (the ZowieBox-SDI) follows the USA feed in both.
+MAIN_ROUTING = (2, 2, 2, 1, 2, 3, 2, 2)
+BACKUP_ROUTING = (7, 7, 7, 1, 7, 5, 7, 7)
+# What the real matrix read on 2026-11-24 (outputs 3 and 4 on BrightSign, output 7 on the main USA feed): matches no preset.
+READING_2026_11_24 = (2, 2, 1, 1, 2, 3, 2, 7)
 EVERYTHING_ON_BRIGHTSIGN = (1, 1, 1, 1, 1, 1, 1, 1)
 
 _ROUTE = re.compile(r"^([1-8])v([1-8](?:,[1-8])*)\.$")

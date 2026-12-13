@@ -29,6 +29,7 @@ flowchart LR
 - Alarm rules for frozen picture, black, silence, loudness, off air, a clip running past its expected end, and "nothing playing" for too long.
 - A live dashboard for desktop and phone, with a siren that stays silent until someone taps, and an offline page that still opens when the network is down.
 - Optional sections: AV matrix switching with an audit trail, a feed monitor for a carrier stream, and staff shifts with a "who is on it" record.
+- Newer sections: an encoders card (each encoder's own status page, information only), a check of every playout card's output settings, a read of Insta Playout 5.2.0's own saved state with pause, freeze and overrun alarms, and a status row for a small SDI encoder and decoder.
 
 ## Security design in brief
 

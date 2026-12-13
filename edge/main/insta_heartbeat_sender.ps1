@@ -60,7 +60,20 @@ param(
     [string]$SiteCFeedGroup = "224.1.1.1",
     [int[]]$SiteCFeedPorts = @(5004, 5005),
     [string]$SiteCFeedLanPrefix = "192.168.7.",
+    # The encoder reader (the unpublished design notes part 8): this PC reads the four stream encoders on the studio network in the background and puts what it read in the heartbeat (field
+    # `encoder_status`), so the standby has the encoders even while Core is down. $false switches it off here, and it is off by itself while the login file below does not exist.
+    [bool]$EncoderMonitor = $true,
+    [string]$EncoderLoginFile = "C:\ClarixWatchdog\edge\encoder.login",
+    [int]$EncoderPollSeconds = 5,
     [int]$PairWindowSeconds = 10,  # processes starting within this many seconds of each other are one pair
+    # The read-only player helper (edge/main/insta_player_probe.ps1, run as its own task) writes which clip each Insta engine's player is decoding. When the file is missing, old, odd or from the
+    # future this sender behaves exactly as it did before the helper existed. "" switches the reading off.
+    [string]$PlayerStatePath = "C:\ProgramData\ClarixWatchdog\player_state.json",
+    # Insta Playout 5.2.0 (installed 2026-12-07) keeps each channel's live state under this folder, in Playout1, Playout2, ... (the unpublished design notes). It is the profile of the
+    # account Insta runs as on MAIN, written out in full: the sender task runs as a different account, so its own profile would be the wrong place.
+    [string]$Insta52Root = "C:\Users\station\AppData\Local\Insta Playout",
+    # On MAIN the sender also tells Core when a channel stands still (paused, frozen, not advancing), in SITE-B's event form (the unpublished design notes section 10). $false switches the events off here.
+    [bool]$StandstillEvents = $true,
     # Shared secret the listener requires in the X-Watchdog-Token header, kept in a locked-down file.
     [string]$TokenFile = "C:\ClarixWatchdog\edge\watchdog.token",
     [string]$StateDir = (Join-Path $PSScriptRoot "state")
@@ -402,6 +415,266 @@ function Get-SiteCLogLine {
 }
 #endregion site_c-feed
 
+#region encoder-reader
+# KEEP THIS REGION IDENTICAL IN BOTH SENDERS (ops/test_edge_senders.py and ops/test_encoder_reader.py check it; edge/tests/Test-EncoderReader.ps1 tests how it behaves).
+# The encoder reader (the unpublished design notes part 8). The four stream encoders answer only on the studio network, which this PC is on. This region reads each one's status page
+# (GET /get_status, the page's own read-only request; nothing else is ever asked) every few seconds IN THE BACKGROUND and puts the newest FINISHED reading of each into the heartbeat
+# (field `encoder_status`), so Core and the standby both learn about the encoders from the one message that already goes to both, even while Core is down.
+# Safe by construction: it only READS; each read runs in its own runspace with a time limit on every request, so a slow or dead encoder can never hold a heartbeat up; every fault is a failed
+# reading and never an exception into the loop; the encoder login comes from a locked-down file (missing means the reader is simply off) and is never logged or sent; and a stream key or a
+# password in a reply is masked HERE, before anything leaves this PC.
+$script:EncoderUnits = [ordered]@{ site_c = "192.168.7.166"; usa_roku = "192.168.7.168"; caribbean_roku = "192.168.7.167"; usa_backup = "192.168.7.169" }
+$script:EncoderState = @{}              # per encoder: the newest finished reading and the read still in flight
+$script:EncoderPool = $null             # the runspaces the reading runs in
+$script:EncoderLog = @{}                # rate-limits the "encoder reader failed" note, like $script:FailureLog does for failures
+$script:EncoderReaderOverride = $null   # tests only: a script block ($Ip) that answers in place of the network, in the foreground
+$script:EncoderStuckSeconds = 30        # a read still not finished after this long is abandoned and counted as failed
+$script:EncoderMaxChars = 60000         # a masked reply longer than this is not sent
+
+function Get-EncoderMd5Hex {
+    # The encoder speaks HTTP Digest, which is MD5: this is the protocol, not a way to keep a secret.
+    param([string]$Text)
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try { return (($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString("x2") }) -join "") }
+    finally { $md5.Dispose() }
+}
+
+function ConvertFrom-EncoderChallenge {
+    # The parameters of a `WWW-Authenticate: Digest ...` header, or $null when it is not one this code can answer (another scheme, no realm or nonce, an algorithm other than MD5).
+    param([string]$Header)
+    $text = ([string]$Header).Trim()
+    if ($text.Length -lt 7 -or $text.Substring(0, 6).ToLowerInvariant() -ne "digest") { return $null }
+    $found = @{}
+    foreach ($m in [regex]::Matches($text.Substring(6), '([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"\\]*)"|([^\s,"]+))')) {
+        $found[$m.Groups[1].Value.ToLowerInvariant()] = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+    }
+    if (-not $found.realm -or -not $found.nonce) { return $null }
+    if ($found.algorithm -and $found.algorithm.ToUpperInvariant() -ne "MD5") { return $null }
+    $qops = @(([string]$found.qop -split ",") | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if ($qops.Count -gt 0 -and $qops -notcontains "auth") { return $null }
+    $found.qop = if ($qops.Count -gt 0) { "auth" } else { "" }
+    return $found
+}
+
+function New-EncoderDigestHeader {
+    # The `Authorization: Digest ...` header that answers $Challenge for one request. Proven against the three real requests captured from the owner's own browser (ops/encoder_fixtures.py).
+    param([string]$User, [string]$Password, [hashtable]$Challenge, [string]$Method, [string]$Uri, [int]$Nc = 1, [string]$Cnonce = "")
+    if (-not $Cnonce) {
+        $bytes = New-Object byte[] 8
+        $rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::new()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $Cnonce = (($bytes | ForEach-Object { $_.ToString("x2") }) -join "")
+    }
+    $count = "{0:x8}" -f $Nc
+    $qop = [string]$Challenge.qop
+    $first = Get-EncoderMd5Hex -Text ($User + ":" + $Challenge.realm + ":" + $Password)
+    $second = Get-EncoderMd5Hex -Text ($Method + ":" + $Uri)
+    $response = if ($qop) { Get-EncoderMd5Hex -Text ($first + ":" + $Challenge.nonce + ":" + $count + ":" + $Cnonce + ":" + $qop + ":" + $second) } else { Get-EncoderMd5Hex -Text ($first + ":" + $Challenge.nonce + ":" + $second) }
+    $parts = @(('username="' + $User + '"'), ('realm="' + $Challenge.realm + '"'), ('nonce="' + $Challenge.nonce + '"'), ('uri="' + $Uri + '"'), ('response="' + $response + '"'))
+    if ($qop) { $parts += "qop=$qop"; $parts += "nc=$count"; $parts += ('cnonce="' + $Cnonce + '"') }
+    return "Digest " + ($parts -join ", ")
+}
+
+function Hide-EncoderUrl {
+    # An address that can carry a stream key keeps its scheme, its host and port and (for a push) the name of the application, and loses the key and any query. SRT and multicast
+    # addresses keep scheme, host and port only.
+    param([string]$Url)
+    $m = [regex]::Match(([string]$Url).Trim(), '^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#\s]*)([^?#\s]*)')
+    if (-not $m.Success) { return $Url }
+    $scheme = $m.Groups[1].Value.ToLowerInvariant()
+    $server = $m.Groups[2].Value
+    $path = $m.Groups[3].Value
+    if (@("rtmp", "rtmps", "rtmpt", "http", "https", "rtsp") -contains $scheme) {
+        $parts = @($path.Split("/") | Where-Object { $_ -ne "" })
+        if ($parts.Count -ge 2) { return ($scheme + "://" + $server + "/" + $parts[0] + "/KEY-MASKED") }
+        if ($parts.Count -eq 1) { return ($scheme + "://" + $server + "/KEY-MASKED") }
+        return ($scheme + "://" + $server)
+    }
+    return ($scheme + "://" + $server + $path)
+}
+
+function ConvertTo-EncoderMaskedXml {
+    # The status reply with what the dashboard never reads taken out (most of its size) and every key and password hidden. Masking twice changes nothing.
+    param([string]$Xml)
+    if ([string]::IsNullOrEmpty($Xml)) { return "" }
+    $text = $Xml
+    foreach ($name in @("hls_cache", "hls_mp4_cache", "hls_push_speeds", "trtc_status", "disk", "disk_list", "user", "g4", "wifi", "lan_dhcp")) {
+        $text = [regex]::Replace($text, ('(?s)<' + $name + '\b[^>]*?(?:/>|>.*?</' + $name + '>)'), "")
+    }
+    $text = [regex]::Replace($text, '(?s)<(?<t>ts_url0|flv_url0|fmp4_url0)\b[^>]*>.*?</\k<t>>', "")
+    $text = [regex]::Replace($text, '(?s)<(?<t>total_size|left_pics|packs)\b[^>]*>[^<]*</\k<t>>', "")
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups["open"].Value + (Hide-EncoderUrl -Url $m.Groups["v"].Value) + $m.Groups["close"].Value }
+    $text = [regex]::Replace($text, '(?s)(?<open><(?<t>[A-Za-z_][A-Za-z0-9_]*url[A-Za-z0-9_]*)\b[^>]*>)(?<v>[^<]*)(?<close></\k<t>>)', $evaluator)
+    $text = [regex]::Replace($text, '(?s)(?<open><(?<t>[A-Za-z_][A-Za-z0-9_]*(?:pass|pwd|token|secret|usersig)[A-Za-z0-9_]*)\b[^>]*>)(?<v>[^<]+)(?<close></\k<t>>)', '${open}MASKED${close}')
+    $text = [regex]::Replace($text, '>\s+<', '><')
+    return $text
+}
+
+function Read-EncoderLogin {
+    # @{ user; password } from a one-line file "user:password" (the user is everything before the first colon), or $null: no file, an empty file or a line with no colon means the reader is off.
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $line = (([string](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+        $at = $line.IndexOf(":")
+        if ($at -lt 1 -or $at -ge ($line.Length - 1)) { return $null }
+        return @{ user = $line.Substring(0, $at).Trim(); password = $line.Substring($at + 1).TrimEnd("`r", "`n") }
+    }
+    catch { return $null }
+}
+
+function Invoke-EncoderGet {
+    # One GET with a time limit and a size limit. Returns @{ status; header (WWW-Authenticate); body; tooBig }; throws only when nothing answered at all.
+    param([string]$Url, [string]$Authorization = "", [int]$TimeoutMs = 4000, [int]$MaxBytes = 262144)
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Method = "GET"
+    $request.Timeout = $TimeoutMs
+    $request.ReadWriteTimeout = $TimeoutMs
+    $request.AllowAutoRedirect = $false
+    $request.KeepAlive = $false
+    $request.Proxy = $null
+    $request.Accept = "application/xml, text/xml, */*"
+    $request.Headers.Add("X-Requested-With", "XMLHttpRequest")
+    if ($Authorization) { $request.Headers.Add("Authorization", $Authorization) }
+    try { $response = $request.GetResponse() }
+    catch [System.Net.WebException] {
+        if ($null -eq $_.Exception.Response) { throw }
+        $response = $_.Exception.Response
+    }
+    try {
+        $status = [int]$response.StatusCode
+        $header = [string]$response.Headers["WWW-Authenticate"]
+        $memory = New-Object System.IO.MemoryStream
+        $stream = $response.GetResponseStream()
+        $buffer = New-Object byte[] 8192
+        while ($memory.Length -le $MaxBytes) {
+            $got = $stream.Read($buffer, 0, $buffer.Length)
+            if ($got -le 0) { break }
+            $memory.Write($buffer, 0, $got)
+        }
+        $big = $memory.Length -gt $MaxBytes
+        return @{ status = $status; header = $header; body = [Text.Encoding]::UTF8.GetString($memory.ToArray()); tooBig = $big }
+    }
+    finally { $response.Close() }
+}
+
+function Read-EncoderStatus {
+    # One encoder, one reading: @{ ok; xml (masked); reason }. The first request (no login) gets the challenge, the second answers it, and both name exactly the same address. Never throws.
+    param([string]$Ip, [string]$User, [string]$Password, [int]$Port = 80, [int]$TimeoutMs = 4000)
+    $uri = "/get_status?_=" + [int64]([DateTime]::UtcNow - (New-Object DateTime 1970, 1, 1)).TotalMilliseconds
+    $url = "http://" + $Ip + ":" + $Port + $uri
+    try {
+        $reply = Invoke-EncoderGet -Url $url -TimeoutMs $TimeoutMs
+        if ($reply.status -eq 401) {
+            $challenge = ConvertFrom-EncoderChallenge -Header $reply.header
+            if ($null -eq $challenge) { return @{ ok = $false; xml = ""; reason = "login challenge not understood" } }
+            $reply = Invoke-EncoderGet -Url $url -Authorization (New-EncoderDigestHeader -User $User -Password $Password -Challenge $challenge -Method "GET" -Uri $uri) -TimeoutMs $TimeoutMs
+            if ($reply.status -eq 401) { return @{ ok = $false; xml = ""; reason = "login refused" } }
+        }
+        if ($reply.status -ne 200) { return @{ ok = $false; xml = ""; reason = ("HTTP " + $reply.status) } }
+        if ($reply.tooBig) { return @{ ok = $false; xml = ""; reason = "reply too large" } }
+        if ($reply.body.IndexOf("<status") -lt 0) { return @{ ok = $false; xml = ""; reason = "not a status page" } }
+        $masked = ConvertTo-EncoderMaskedXml -Xml $reply.body
+        if ($masked.Length -gt $script:EncoderMaxChars) { return @{ ok = $false; xml = ""; reason = "reply too large" } }
+        return @{ ok = $true; xml = $masked; reason = "" }
+    }
+    catch { return @{ ok = $false; xml = ""; reason = "unreachable" } }
+}
+
+function Get-EncoderRunspaceScript {
+    # A runspace starts empty, so the script it runs carries the functions the read needs, then reads and stamps the moment it finished on the same stopwatch Get-MonotonicSeconds uses.
+    $names = @("Get-EncoderMd5Hex", "ConvertFrom-EncoderChallenge", "New-EncoderDigestHeader", "Invoke-EncoderGet", "Hide-EncoderUrl", "ConvertTo-EncoderMaskedXml", "Read-EncoderStatus")
+    $text = ($names | ForEach-Object { "function " + $_ + " {`n" + (Get-Command -Name $_ -CommandType Function).ScriptBlock.ToString() + "`n}" }) -join "`n"
+    $text += "`n" + '$script:EncoderMaxChars = 60000' + "`n"
+    $text += '$result = Read-EncoderStatus -Ip $args[0] -User $args[1] -Password $args[2] -Port $args[3] -TimeoutMs $args[4]' + "`n"
+    $text += '$result.finished = [double][System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency' + "`n"
+    $text += '$result' + "`n"
+    return $text
+}
+
+function Start-EncoderRead {
+    param([string]$Ip, $Login, [int]$Port, [int]$TimeoutMs)
+    if ($null -eq $script:EncoderPool) {
+        $script:EncoderPool = [runspacefactory]::CreateRunspacePool(1, 4)
+        $script:EncoderPool.Open()
+    }
+    $shell = [powershell]::Create()
+    $shell.RunspacePool = $script:EncoderPool
+    [void]$shell.AddScript((Get-EncoderRunspaceScript)).AddArgument($Ip).AddArgument([string]$Login.user).AddArgument([string]$Login.password).AddArgument($Port).AddArgument($TimeoutMs)
+    return @{ shell = $shell; handle = $shell.BeginInvoke() }
+}
+
+function Complete-EncoderRead {
+    # The finished result of a read in flight, or $null while it is still going. A read stuck longer than EncoderStuckSeconds is abandoned and answers as failed.
+    param($Run, [double]$ElapsedSeconds)
+    if (-not $Run.handle.IsCompleted) {
+        if ($ElapsedSeconds -lt $script:EncoderStuckSeconds) { return $null }
+        try { $Run.shell.Stop() } catch { }
+        try { $Run.shell.Dispose() } catch { }
+        return @{ ok = $false; xml = ""; reason = "reader stuck"; finished = (Get-MonotonicSeconds) }
+    }
+    try {
+        $output = $Run.shell.EndInvoke($Run.handle)
+        $item = if ($output.Count -gt 0) { $output[$output.Count - 1] } else { $null }
+        # A hashtable is also a PSObject, and .BaseObject on a hashtable is a key lookup that finds nothing: only a wrapped value is unwrapped.
+        if ($item -isnot [hashtable] -and $item -is [System.Management.Automation.PSObject]) { $item = $item.BaseObject }
+        if ($item -isnot [hashtable]) { return @{ ok = $false; xml = ""; reason = "reader fault"; finished = (Get-MonotonicSeconds) } }
+        return $item
+    }
+    catch { return @{ ok = $false; xml = ""; reason = "reader fault"; finished = (Get-MonotonicSeconds) } }
+    finally { try { $Run.shell.Dispose() } catch { } }
+}
+
+function Get-EncoderStatusReport {
+    # The `encoder_status` field of the heartbeat: the newest FINISHED reading of each encoder (a read still in flight is not in it), or $null when there is no login or nothing has finished yet.
+    # Each call collects what has finished and starts the next read of an encoder once EncoderPollSeconds have passed since it started; it never waits for the network.
+    param($Login, [double]$MonoSeconds, [int]$PollSeconds = 5, [int]$Port = 80, [int]$TimeoutMs = 4000)
+    if ($null -eq $Login) { return $null }
+    $units = @{}
+    foreach ($key in @($script:EncoderUnits.Keys)) {
+        if (-not $script:EncoderState.ContainsKey($key)) { $script:EncoderState[$key] = @{ n = 0; has = $false; ok = $false; reason = ""; xml = ""; finished = 0.0; started = -1000000.0; run = $null } }
+        $state = $script:EncoderState[$key]
+        if ($null -ne $state.run) {
+            $done = Complete-EncoderRead -Run $state.run -ElapsedSeconds ($MonoSeconds - $state.started)
+            if ($null -ne $done) {
+                $state.run = $null
+                $state.n = $state.n + 1
+                $state.has = $true
+                $state.ok = [bool]$done.ok
+                $state.reason = [string]$done.reason
+                $state.xml = [string]$done.xml
+                $state.finished = if ($done.ContainsKey("finished")) { [double]$done.finished } else { $MonoSeconds }
+            }
+        }
+        if ($null -eq $state.run -and ($MonoSeconds - $state.started) -ge $PollSeconds) {
+            $state.started = $MonoSeconds
+            if ($null -ne $script:EncoderReaderOverride) {
+                try { $result = & $script:EncoderReaderOverride $script:EncoderUnits[$key] }
+                catch { $result = @{ ok = $false; xml = ""; reason = "reader fault" } }
+                $state.n = $state.n + 1
+                $state.has = $true
+                $state.ok = [bool]$result.ok
+                $state.reason = [string]$result.reason
+                $state.xml = [string]$result.xml
+                $state.finished = $MonoSeconds
+            }
+            else {
+                try { $state.run = Start-EncoderRead -Ip $script:EncoderUnits[$key] -Login $Login -Port $Port -TimeoutMs $TimeoutMs }
+                catch { $state.run = $null; $state.n = $state.n + 1; $state.has = $true; $state.ok = $false; $state.reason = "reader fault"; $state.xml = ""; $state.finished = $MonoSeconds }
+            }
+        }
+        if ($state.has) {
+            $unit = @{ n = $state.n; ok = $state.ok; age_seconds = [math]::Round([math]::Max($MonoSeconds - $state.finished, 0), 1) }
+            if ($state.ok) { $unit.xml = $state.xml } else { $unit.reason = $state.reason }
+            $units[$key] = $unit
+        }
+    }
+    if ($units.Count -eq 0) { return $null }
+    return @{ version = 1; units = $units }
+}
+#endregion encoder-reader
+
 #region engine-activity
 # Measured on air 2026-10-10: Insta engines used 1.0-1.6 cores and AdMax engines 0.8-1.2 cores,
 # steadily, in every 10 s window. 0.30 is far below that and far above an engine that has stopped.
@@ -718,9 +991,9 @@ function Get-FileBlockItems {
     return $items
 }
 
-function Get-InstaFileBlockNowPlaying {
-    # The item the FileBlock schedule says is on air at NowUtc, or $null. Only when FileBlock is ON, exactly one schedule exists for today, the items add
-    # up to the total the schedule states (within 2 minutes), and the clock is inside the block. Never throws.
+function Get-FileBlockSchedule {
+    # Today's FileBlock schedule for one channel, or $null: only when FileBlock is ON, exactly one schedule folder exists for today, and the items add up to the total the schedule
+    # states (within 2 minutes). Moved out of Get-InstaFileBlockNowPlaying (2026-11-19) so the estimate and the player-based answer trust exactly the same items. Never throws.
     param([string]$RootPath, [datetime]$NowUtc)
     try {
         $fbDir = Join-Path $RootPath "FileBlock"
@@ -764,6 +1037,22 @@ function Get-InstaFileBlockNowPlaying {
         if ($totalText.Groups[1].Success) { $statedDays = [int]$totalText.Groups[1].Value }
         $stated = ($statedDays * 86400) + ([int]$totalText.Groups[2].Value * 3600) + ([int]$totalText.Groups[3].Value * 60) + [int]$totalText.Groups[4].Value
         if ([math]::Abs($stated - $total) -gt 120) { return $null }
+        return [PSCustomObject]@{ items = $items; startOffset = $startOffset; total = $total; nowLocal = $nowLocal }
+    }
+    catch { return $null }
+}
+
+function Get-InstaFileBlockNowPlaying {
+    # The item the FileBlock schedule says is on air at NowUtc, or $null. Only when FileBlock is ON, exactly one schedule exists for today, the items add
+    # up to the total the schedule states (within 2 minutes), and the clock is inside the block. Never throws.
+    param([string]$RootPath, [datetime]$NowUtc)
+    try {
+        $sched = Get-FileBlockSchedule -RootPath $RootPath -NowUtc $NowUtc
+        if ($null -eq $sched) { return $null }
+        $items = @($sched.items)
+        $total = $sched.total
+        $startOffset = $sched.startOffset
+        $nowLocal = $sched.nowLocal
         $position = ($nowLocal - $nowLocal.Date).TotalSeconds - $startOffset
         if ($position -lt 0 -or $position -ge $total) { return $null }
         $offset = 0.0
@@ -789,16 +1078,136 @@ function Get-InstaFileBlockNowPlaying {
 }
 #endregion fileblock-schedule
 
+#region player-probe
+# The clip each Insta engine's player is DECODING right now, from the helper's file (edge/main/insta_player_probe.ps1). Added 2026-11-19 at the owner's request ("use SITE-B's approach, they are both
+# using the same playout"). In FileBlock hours Insta does not rewrite Mainplaylist.xml, so without this the item could only be COUNTED from the clock through the day's nominal schedule (an estimate that
+# can be wrong). This is a port of SITE-B's PlayerTiming.apply (site_b-detector, insta_detector/player_timing.py):
+#   * the clip NAME is the file the decoding player holds open;
+#   * the LENGTH and the NEXT item come from the day's FileBlock schedule (a repeated filler, such as the 7-second ident, is placed by following the order from the clip before it);
+#   * the START is the moment the helper SAW the player begin decoding. A player already decoding when the helper started has NO start until the next change: nothing here guesses one;
+#   * when the playlist's own row names the same clip, that row (its start and length) stands; when it names another clip the player wins (Insta is not rewriting the file);
+#   * anything doubtful (no file, old file, odd content, no clip) gives $null and the caller uses the old rules, so the output is then identical to what it was before.
+# LIMIT: a pause is not added to the start (SITE-B adds pauses of 15 s or more); the bar is already marked paused by the pause detector.
+$PlayerStateMaxAgeSeconds = 15      # the helper writes every 2 s; an older file is the helper being down, not a quiet player
+$PlayerStateFutureToleranceSeconds = 5
+$PlayerLookahead = 6                # how many items ahead of the previous clip a repeated name is looked for
+$script:PlayerClips = @{}           # feed -> the clip being followed (key, index in the block, length, next item)
+
+function Read-PlayerProbeState {
+    # The helper's latest file as @{ engines = @{ "<engine pid>" = @{ media; player_pid; player_created; first_decoding_t } } }, or $null when there is no usable, recent one. Never throws.
+    param([string]$Path, [datetime]$NowUtc)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $doc = $null
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $doc = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    }
+    catch { return $null }
+    try {
+        if ($null -eq $doc -or $doc.v -ne 1 -or $null -eq $doc.t) { return $null }
+        $written = [double]$doc.t
+        if ([double]::IsNaN($written) -or [double]::IsInfinity($written)) { return $null }
+        $nowEpoch = ($NowUtc.ToUniversalTime() - [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalSeconds
+        $age = $nowEpoch - $written
+        if ($age -gt $PlayerStateMaxAgeSeconds -or $age -lt (0 - $PlayerStateFutureToleranceSeconds)) { return $null }
+        $engines = @{}
+        if ($null -ne $doc.engines) {
+            foreach ($prop in $doc.engines.PSObject.Properties) {
+                $v = $prop.Value
+                $media = $null
+                if ($v.media -is [string] -and $v.media.Length -gt 0 -and $v.media.Length -lt 300 -and $v.media -notmatch '[\x00-\x1f]') { $media = [string]$v.media }
+                $first = $null
+                if ($v.witnessed -eq $true -and $null -ne $v.first_decoding_t) {
+                    $candidate = [double]::NaN
+                    try { $candidate = [double]$v.first_decoding_t } catch { }      # one odd field costs that field only, never the whole file
+                    if (-not [double]::IsNaN($candidate) -and $candidate -le ($nowEpoch + $PlayerStateFutureToleranceSeconds) -and $candidate -ge ($nowEpoch - 259200)) { $first = $candidate }
+                }
+                $length = $null
+                if ($null -ne $v.duration_s) {
+                    $candidateLength = [double]::NaN
+                    try { $candidateLength = [double]$v.duration_s } catch { }
+                    if (-not [double]::IsNaN($candidateLength) -and $candidateLength -gt 0 -and $candidateLength -le 259200) { $length = $candidateLength }
+                }
+                $engines[[string]$prop.Name] = @{ media = $media; player_pid = $v.player_pid; player_created = $v.player_created; first_decoding_t = $first; duration_s = $length }
+            }
+        }
+        return @{ engines = $engines; written = $written }
+    }
+    catch { return $null }
+}
+
+function Find-BlockItemIndex {
+    # Where in the block a clip is: the first match after the previous clip (within the lookahead), else the only match, else $null (a repeated filler with no clip before it is not guessed).
+    param([object[]]$Items, [string]$Name, $Previous)
+    $hits = @()
+    for ($i = 0; $i -lt $Items.Count; $i++) { if ($Items[$i].name -ieq $Name) { $hits += $i } }
+    if ($hits.Count -eq 0) { return $null }
+    if ($null -ne $Previous -and [int]$Previous -lt $Items.Count) {
+        for ($step = 1; $step -le $PlayerLookahead; $step++) {
+            $candidate = ([int]$Previous + $step) % $Items.Count
+            if ($hits -contains $candidate) { return $candidate }
+        }
+    }
+    if ($hits.Count -eq 1) { return $hits[0] }
+    return $null
+}
+
+function Get-PlayerNowPlaying {
+    # The answer built from the player's clip, or $null (use the old rules). $Entry is one engine's entry from Read-PlayerProbeState; $XmlAnswer is what the playlist's own row says (or $null).
+    param([string]$Feed, [string]$RootPath, [datetime]$NowUtc, $Entry, $XmlAnswer)
+    try {
+        if ($null -eq $Entry -or [string]::IsNullOrWhiteSpace($Entry.media)) { return $null }
+        $media = [string]$Entry.media
+        if ($null -ne $XmlAnswer -and $XmlAnswer.filename -ieq $media) { return $XmlAnswer }      # the playlist row names the clip the player holds: its own start and length stand
+        $clipKey = "{0}:{1}|{2}" -f $Entry.player_pid, $Entry.player_created, $media
+        $mem = $script:PlayerClips[$Feed]
+        if ($null -eq $mem -or $mem.key -ne $clipKey) {
+            $sched = Get-FileBlockSchedule -RootPath $RootPath -NowUtc $NowUtc
+            $items = @()
+            if ($null -ne $sched) { $items = @($sched.items) }
+            $previous = $null
+            if ($null -ne $mem) { $previous = $mem.index }
+            $index = Find-BlockItemIndex -Items $items -Name $media -Previous $previous
+            $duration = $null
+            if ($null -ne $index) { $duration = $items[$index].dur }
+            else {
+                $lengths = @($items | Where-Object { $_.name -ieq $media } | ForEach-Object { [math]::Round($_.dur, 1) } | Select-Object -Unique)
+                if ($lengths.Count -eq 1) { $duration = $lengths[0] }
+            }
+            # a clip that is in no schedule (MAIN-USA plays some) has the length of its own file, read by the helper from the MP4 header
+            if ($null -eq $duration -and $null -ne $Entry.duration_s) { $duration = $Entry.duration_s }
+            $next = $null
+            if ($null -ne $index -and ($index + 1) -lt $items.Count) { $next = $items[$index + 1].name }
+            $mem = @{ key = $clipKey; index = $index; duration = $duration; next = $next }
+            $script:PlayerClips[$Feed] = $mem
+        }
+        $answer = [ordered]@{ filename = $media; result = "Player (open file)"; duration = "" }
+        if ($null -ne $mem.duration) { $answer["duration_s"] = [math]::Round([double]$mem.duration, 1) }
+        if ($null -ne $Entry.first_decoding_t) {
+            $answer["started_utc"] = [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddSeconds([double]$Entry.first_decoding_t).ToString("o")
+        }
+        if ($null -ne $mem.next) { $answer["next"] = $mem.next }
+        $answer["estimated"] = $false
+        return [PSCustomObject]$answer
+    }
+    catch { return $null }
+}
+#endregion player-probe
+
 function Get-InstaNowPlaying {
     # Reads one channel's playlist (read-only). Insta rewrites the file at each item change, so a
     # failed read keeps the last good answer for up to a minute instead of blanking the tile. When the
     # playlist names no item that is still on air (Insta stopped rewriting it: FileBlock hours), the
     # day's FileBlock schedule is the fallback.
-    param([string]$Feed, [string]$RootPath, [datetime]$NowUtc)
+    param([string]$Feed, [string]$RootPath, [datetime]$NowUtc, $PlayerEntry = $null)
     $path = Join-Path $RootPath "Settings\Mainplaylist.xml"
     $found = $null
     try {
-        if (Test-Path -LiteralPath $path) { $found = Get-InstaNowPlayingFromXml -Xml (Get-Content -LiteralPath $path -Raw -ErrorAction Stop) -NowUtc $NowUtc }
+        $fromXml = $null
+        if (Test-Path -LiteralPath $path) { $fromXml = Get-InstaNowPlayingFromXml -Xml (Get-Content -LiteralPath $path -Raw -ErrorAction Stop) -NowUtc $NowUtc }
+        # The player's clip, when the helper names one, outranks the playlist row that disagrees with it (block hours) and the clock count; with no helper answer this is the old order.
+        $found = Get-PlayerNowPlaying -Feed $Feed -RootPath $RootPath -NowUtc $NowUtc -Entry $PlayerEntry -XmlAnswer $fromXml
+        if ($null -eq $found) { $found = $fromXml }
         if ($null -eq $found) { $found = Get-InstaFileBlockNowPlaying -RootPath $RootPath -NowUtc $NowUtc }
         $readOk = $true
     }
@@ -950,6 +1359,10 @@ function Get-InstaInstances {
     try { $children = @(Get-CimInstance Win32_Process -Filter "Name='MServer.exe'" -ErrorAction Stop) } catch { $children = $null }
     $media = Get-MServerRates -Counters $script:ChildCounters -Children $children -MonoSeconds $mono
 
+    # Judged against the REAL clock, not $NowUtc: $NowUtc is the start of this cycle, and by the time this line runs (after the process and WMI reads, several seconds on a busy MAIN) the helper's
+    # file is newer than it, which looked like a file from the future and was rejected, so the player's clip was never used (found live 2026-11-19, read-only trace on MAIN).
+    $playerState = Read-PlayerProbeState -Path $PlayerStatePath -NowUtc ([datetime]::UtcNow)
+
     $instances = @()
     for ($i = 0; $i -lt $FeedOrder.Count; $i++) {
         $feed = $FeedOrder[$i]
@@ -965,7 +1378,9 @@ function Get-InstaInstances {
             engine_present   = ($pair.EnginePid -gt 0)
             unpaired         = $pair.Unpaired
         }
-        $nowPlaying = Get-InstaNowPlaying -Feed $feed -RootPath $InstaRoots[$feed] -NowUtc $NowUtc
+        $playerEntry = $null
+        if ($null -ne $playerState -and $pair.EnginePid -gt 0) { $playerEntry = $playerState.engines[[string]$pair.EnginePid] }
+        $nowPlaying = Get-InstaNowPlaying -Feed $feed -RootPath $InstaRoots[$feed] -NowUtc $NowUtc -PlayerEntry $playerEntry
         if ($nowPlaying) { $instance["now_playing"] = $nowPlaying }
         if ($pair.Engine) {
             $activity = Update-EngineActivity -State $script:ActivityState -Feed $feed -ProcessId $pair.EnginePid `
@@ -1058,6 +1473,775 @@ function Wait-ForItemChangeOrInterval {
 }
 #endregion item-change-wait
 
+#region insta52
+# Insta Playout 5.2.0, installed on MAIN 2026-12-07 (the unpublished design notes). It is a rewrite, and nothing the code above looks for exists any more: one process per channel named
+# InstaPlayout.exe (no launcher/engine pair, no MServer.exe), and the old Indytek folders are frozen at the moment of the update. What it DOES keep, per channel, under
+# $Insta52Root\PlayoutN: Recovery\SessionState.json (CurrentItemIndex, PositionTicks, TransportState, SavedUtc), saved every 5 s, and Recovery\MainPlaylistRecovery.bpl (the playlist,
+# written in the same save). Measured read-only on MAIN 2026-12-07:
+#   * PositionTicks is the position INSIDE the clip (100 ns ticks). Saved time minus position matched the previous item's PlayLog end within 1 s on both channels.
+#   * the index and the position change in the same save at an item change, and the playlist and the state are written less than 5 ms apart.
+#   * TransportState: 0 Stopped, 1 Playing, 2 Paused (read from InstaPlayout.dll's metadata, not by running it).
+# NOT yet seen: what these files do while a channel is paused, stopped or hung. So this path never confirms a freeze alarm (advance_alarm_confirmed is always false) until the
+# supervised pause test; a CLOSED Insta still gives Core's Player Down. Every file is opened so Insta can keep writing, renaming or deleting it; nothing here writes there.
+# Only Playout1 (usa) and Playout2 (caribbean) are read. Insta 3 and 4 exist on MAIN but are not used, and by the owner's rule (2026-12-08) never give any reading.
+# LEARN: when a vendor rewrites the software you monitor, read what the new version WRITES (its own state and logs) instead of re-guessing from the outside (CPU, process
+# names); a file the program saves for its own crash recovery is about the most honest status report it can give.
+$Insta52ProcessName = "InstaPlayout"
+$Insta52Channels = [ordered]@{ usa = "Playout1"; caribbean = "Playout2" }   # confirmed by the owner 2026-12-08; Insta's own Channel Names (USA, Carribean) are only checked against it
+$Insta52FreshSeconds = 15.0          # three missed 5 s saves
+$Insta52FutureToleranceSeconds = 5.0
+$Insta52SameSaveSeconds = 1.0        # the playlist and the state of one save are written within milliseconds of each other
+$Insta52RelatchSeconds = 3.0         # a start that moves by more than this is a new start (seek, end of a pause), not jitter
+$Insta52TicksPerSecond = 10000000.0
+$script:Insta52Track = @{}           # feed -> what the previous save looked like, when it last moved, and the start latched for the item on air
+$script:Insta52NameWarned = @{}
+$script:Insta52Mode = $null
+
+function Read-SharedText {
+    # The whole file as text, opened so Insta can keep writing, renaming or deleting it while it is read. $null when there is no file; throws on any other failure.
+    param([string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return $null }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { return (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)).ReadToEnd() }
+    finally { $stream.Dispose() }
+}
+
+function ConvertTo-Insta52Utc {
+    # Insta writes times like "2026-12-07T14:57:31.7882068Z". Windows PowerShell 5.1 leaves them as text and PowerShell 7 turns them into dates, so both are taken. $null when unusable.
+    param($Value)
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Local) { return $Value.ToUniversalTime() }
+        return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+    }
+    if ($Value -is [string] -and $Value) {
+        $parsed = [datetimeoffset]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal
+        if ([datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) { return $parsed.UtcDateTime }
+    }
+    return $null
+}
+
+function Read-Insta52Channel {
+    # One channel's state as Insta last saved it. status: "ok", "missing" (no state file: its own answer) or "unreadable" (a file that could not be read or made no sense).
+    # The playlist items are offered only when the playlist came from the same save as the state; otherwise items is $null and nothing is named (never an index into another list).
+    param([string]$Root, [string]$Channel, [datetime]$NowUtc)
+    $answer = @{ channel = $Channel; status = "missing"; fresh = $false; saved_utc = $null; age_s = $null; index = $null; position_s = $null; transport = $null
+                 loop = $false; items = $null; playlist_match = $false; channel_name = "" }
+    $statePath = Join-Path $Root "$Channel\Recovery\SessionState.json"
+    $listPath = Join-Path $Root "$Channel\Recovery\MainPlaylistRecovery.bpl"
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $answer.items = $null
+        $answer.playlist_match = $false
+        try {
+            $stateText = Read-SharedText -Path $statePath
+            if ($null -eq $stateText) { $answer.status = "missing"; $answer.fresh = $false; break }
+            $state = $stateText | ConvertFrom-Json
+            $saved = ConvertTo-Insta52Utc $state.SavedUtc
+            if ($null -eq $saved -or $null -eq $state.CurrentItemIndex -or $null -eq $state.PositionTicks) { throw "the state file lacks SavedUtc, CurrentItemIndex or PositionTicks" }
+            $answer.status = "ok"
+            $answer.saved_utc = $saved
+            $answer.index = [int]$state.CurrentItemIndex
+            $answer.position_s = [double]$state.PositionTicks / $Insta52TicksPerSecond
+            $answer.transport = if ($null -ne $state.TransportState) { [int]$state.TransportState } else { $null }
+            $answer.loop = ($state.LoopPlaylist -eq $true)
+            $answer.age_s = ($NowUtc - $saved).TotalSeconds
+            $answer.fresh = ($answer.age_s -le $Insta52FreshSeconds -and $answer.age_s -ge (0 - $Insta52FutureToleranceSeconds))
+            $listText = Read-SharedText -Path $listPath
+            if ($null -ne $listText) {
+                $list = $listText | ConvertFrom-Json
+                $listSaved = ConvertTo-Insta52Utc $list.savedUtc
+                if ($null -ne $listSaved -and [math]::Abs(($listSaved - $saved).TotalSeconds) -le $Insta52SameSaveSeconds) {
+                    $answer.items = @($list.items)
+                    $answer.playlist_match = $true
+                }
+            }
+            if ($answer.playlist_match) { break }       # otherwise a save may have landed between the two reads: look once more
+        }
+        catch {
+            $answer.status = "unreadable"
+            $answer.fresh = $false
+        }
+    }
+    try {
+        $settings = Read-SharedText -Path (Join-Path $Root "$Channel\Settings\GeneralSettings.json")
+        if ($null -ne $settings) { $answer.channel_name = [string](($settings | ConvertFrom-Json).ChannelName) }
+    }
+    catch { $answer.channel_name = "" }           # the name is only a cross-check; an unreadable settings file costs that and nothing else
+    return $answer
+}
+
+function Format-Insta52Clock {
+    param([double]$Seconds)
+    $whole = [math]::Floor($Seconds)
+    return "{0:00}:{1:00}:{2:00}" -f [math]::Floor($whole / 3600), [math]::Floor(($whole % 3600) / 60), ($whole % 60)
+}
+
+function Get-Insta52NextName {
+    # The next ENABLED item after $Index, wrapping to the top only when the playlist loops. $null at the end of a playlist that does not loop.
+    param([object[]]$Items, [int]$Index, [bool]$Loop)
+    $count = $Items.Count
+    for ($step = 1; $step -le $count; $step++) {
+        $j = $Index + $step
+        if ($j -ge $count) {
+            if (-not $Loop) { return $null }
+            $j -= $count
+        }
+        $row = $Items[$j]
+        if ($row.enabled -ne $false -and -not [string]::IsNullOrWhiteSpace([string]$row.name)) { return [string]$row.name }
+    }
+    return $null
+}
+
+function Get-Insta52Item {
+    # The item on air: items[CurrentItemIndex]. "timed" says whether its start and length can be worked out. Only a plain media item with no in or out point is timed, because
+    # those are the only items seen so far; a nested playlist, any other type or a trimmed clip is still NAMED, with no bar drawn on a guess. $null when nothing can be named.
+    param($Channel)
+    if ($null -eq $Channel -or $Channel.status -ne "ok" -or $null -eq $Channel.items) { return $null }
+    $items = @($Channel.items)
+    $i = [int]$Channel.index
+    if ($i -lt 0 -or $i -ge $items.Count) { return $null }
+    $row = $items[$i]
+    $name = [string]$row.name
+    if ([string]::IsNullOrWhiteSpace($name)) { return $null }
+    $sourceTicks = 0.0
+    if ($null -ne $row.sourceDurationTicks) { $sourceTicks = [double]$row.sourceDurationTicks }
+    $inTicks = 0.0
+    if ($null -ne $row.inPointTicks) { $inTicks = [double]$row.inPointTicks }
+    $timed = ([string]$row.type -ieq "media") -and ($inTicks -eq 0) -and ($null -eq $row.outPointTicks) -and ($sourceTicks -gt 0)
+    $duration = $null
+    $clock = ""
+    if ($timed) {
+        $duration = [math]::Round($sourceTicks / $Insta52TicksPerSecond, 1)
+        $clock = Format-Insta52Clock -Seconds $duration
+    }
+    return [ordered]@{ index = $i; filename = $name; duration_s = $duration; duration = $clock; timed = $timed; next = (Get-Insta52NextName -Items $items -Index $i -Loop $Channel.loop) }
+}
+
+function Update-Insta52Motion {
+    # Per feed, from consecutive SAVES (not consecutive heartbeats): is the position moving, how long since it last moved, and the item's start.
+    # THE START IS LATCHED. Core knows an item as "file name + start" and takes the time an item spent paused off that start itself (its _pause marks). If the start were worked
+    # out afresh on every heartbeat it would drift with each save and, during a pause, Core would take the pause off twice. So it is worked out once per item and replaced only
+    # when a save that MOVED shows it more than $Insta52RelatchSeconds away: a seek, or the end of a pause (the start then moves on by the pause, the item key changes and Core's
+    # pause count restarts from zero, so the bar stays right).
+    param([hashtable]$State, [string]$Feed, $Channel, $Item, [datetime]$NowUtc)
+    $track = $State[$Feed]
+    if ($null -eq $track) { $track = @{}; $State[$Feed] = $track }
+    $usable = ($null -ne $Channel -and $Channel.status -eq "ok" -and $Channel.fresh)
+    $moved = $false
+    if ($null -ne $Channel -and $Channel.status -eq "ok" -and $null -ne $Channel.saved_utc -and $Channel.saved_utc -ne $track.saved) {
+        if ($null -ne $track.saved) {
+            $moved = ($Channel.index -ne $track.index) -or ([math]::Abs($Channel.position_s - $track.position) -gt 0.001)
+            if ($moved) { $track.last_move = $Channel.saved_utc }
+        }
+        else { $track.first_seen = $Channel.saved_utc }
+        $track.saved = $Channel.saved_utc
+        $track.index = $Channel.index
+        $track.position = $Channel.position_s
+    }
+
+    $word = "unknown"                                  # a stale or unreadable file says nothing about play or pause
+    if ($usable) {
+        switch ($Channel.transport) { 0 { $word = "stopped" } 1 { $word = "playing" } 2 { $word = "paused" } }
+    }
+    $anchor = if ($null -ne $track.last_move) { $track.last_move } else { $track.first_seen }
+    $age = 0.0
+    if ($null -ne $anchor) { $age = [math]::Max(0.0, ($NowUtc - $anchor).TotalSeconds) }
+    $advancing = $false
+    if ($null -ne $track.last_move -and $age -le $Insta52FreshSeconds -and $word -ne "paused" -and $word -ne "stopped") { $advancing = $true }
+    elseif ($null -eq $track.last_move -and $age -le $Insta52FreshSeconds) { $advancing = $null }      # first look: no movement can have been seen yet, so no claim
+    $ageOut = 0
+    if ($advancing -eq $false) { $ageOut = [int][math]::Round($age, 0) }
+
+    $started = $null
+    if ($usable -and $null -ne $Item -and $Item.timed) {
+        $raw = $Channel.saved_utc.AddSeconds(0 - $Channel.position_s)
+        $computed = [datetime]::new([long]([math]::Round($raw.Ticks / $Insta52TicksPerSecond) * $Insta52TicksPerSecond), [DateTimeKind]::Utc)
+        $key = "{0}|{1}" -f $Item.index, $Item.filename
+        if ($track.latch_key -ne $key -or $null -eq $track.latch) { $track.latch = $computed; $track.latch_key = $key }
+        elseif ($moved -and [math]::Abs(($computed - $track.latch).TotalSeconds) -gt $Insta52RelatchSeconds) { $track.latch = $computed }
+        $started = $track.latch.ToString("o")
+    }
+    return [ordered]@{
+        transport_state     = $word
+        advancing           = $advancing
+        advance_age_seconds = $ageOut
+        started_utc         = $started
+        pause_quiet         = ($usable -and $word -eq "paused")
+    }
+}
+
+function Resolve-Insta52Presence {
+    # Which feeds have a running Insta. MAIN runs two IDENTICAL InstaPlayout.exe processes and nothing in the process list says which channel each one is (owner's choice
+    # 2026-12-08: this counting rule first). A process count of zero means every feed is down. Enough processes for every feed means every feed is up (a paused or hung
+    # channel is not "down"). With fewer processes than feeds, a channel whose state file is still being saved is up; a stale one is down only when every process is
+    # accounted for by a fresh channel. Otherwise a process is unaccounted for and nothing can say which stale channel it belongs to: $null ("unknown"), never a false "down".
+    # Limit: a process of the unused Insta 3 or 4, if ever opened, counts like any other.
+    param([int]$ProcessCount, $FreshByFeed)
+    $feeds = @($FreshByFeed.Keys)
+    $freshCount = @($feeds | Where-Object { $FreshByFeed[$_] -eq $true }).Count
+    $answer = [ordered]@{}
+    foreach ($feed in $feeds) {
+        if ($ProcessCount -le 0) { $answer[$feed] = $false }
+        elseif ($FreshByFeed[$feed] -eq $true -or $ProcessCount -ge $feeds.Count) { $answer[$feed] = $true }
+        elseif ($ProcessCount -le $freshCount) { $answer[$feed] = $false }
+        else { $answer[$feed] = $null }
+    }
+    return $answer
+}
+
+function Get-ActivityMonitorBlock {
+    # The heartbeat's activity_monitor block. Core holds a red alarm only for a sender that sends this block, and releases it only when the sender itself confirms
+    # steady playout (advance_alarm_confirmed). The old path measures engine CPU and confirms, so it sends the block. The 5.2 path never confirms until the supervised
+    # pause test, so it sends $null: with the block, a red on MAIN could never clear (seen live 2026-12-07, both tiles held red for hours while both channels played).
+    # Until then a red on MAIN clears as soon as the heartbeat shows the channel back, the same as any sender that cannot confirm.
+    param([bool]$Use52)
+    if ($Use52) { return $null }
+    return @{ version = 1; model = "engine_cpu_activity"; floor_cores = $BusyFloorCores; startup_grace_seconds = $StartupGraceSeconds }
+}
+
+function Test-Insta52ChannelName {
+    # Does the Channel Name typed into Insta look like this feed? Compared on the first three letters, so "Carribean" (as typed on MAIN) still agrees with caribbean.
+    # $null for a blank name. Only ever a cross-check: the channel-to-feed setting above decides.
+    param([string]$Feed, [string]$ChannelName)
+    $name = ([string]$ChannelName -replace '[^A-Za-z]', '').ToLowerInvariant()
+    if (-not $name) { return $null }
+    $prefix = ([string]$Feed -replace '[^A-Za-z]', '').ToLowerInvariant()
+    if ($prefix.Length -gt 3) { $prefix = $prefix.Substring(0, 3) }
+    return $name.StartsWith($prefix)
+}
+
+function Test-Insta52Mode {
+    # Which path this cycle takes. InstaPlayout.exe running: 5.2.0. Only the old Insta running: the old path (so going back to the old Insta still works). Neither running:
+    # 5.2.0 when its folder exists (it then reports both feeds down), else the old path.
+    param([int]$NewCount, [int]$OldCount, [bool]$RootExists)
+    if ($NewCount -gt 0) { return $true }
+    if ($OldCount -gt 0) { return $false }
+    return $RootExists
+}
+
+function Get-Insta52IndexSignature {
+    # One line that changes when a channel's item or play state changes: "usa:10/1|caribbean:12/1" (index/TransportState). Read once a second by the item-change wait so a new
+    # item reaches Core within a couple of seconds; position and save time are left out on purpose, or the wait would end at every 5 s save. Never throws.
+    param([string]$Root)
+    $parts = @()
+    foreach ($feed in $Insta52Channels.Keys) {
+        $part = "missing"
+        try {
+            $text = Read-SharedText -Path (Join-Path $Root ($Insta52Channels[$feed] + "\Recovery\SessionState.json"))
+            if ($null -ne $text) {
+                $index = [regex]::Match($text, '"CurrentItemIndex"\s*:\s*(-?\d+)')
+                $transport = [regex]::Match($text, '"TransportState"\s*:\s*(\d+)')
+                if ($index.Success) { $part = "{0}/{1}" -f $index.Groups[1].Value, $(if ($transport.Success) { $transport.Groups[1].Value } else { "?" }) }
+                else { $part = "unreadable" }
+            }
+        }
+        catch { $part = "unreadable" }
+        $parts += "${feed}:$part"
+    }
+    return ($parts -join "|")
+}
+
+# The DeckLink output each channel is set to drive (Settings\decklink-output.json, the unpublished design notes). The sender only REPORTS it; Core holds what each channel
+# should be and shows a warning when it differs. Numbers become words only where their meaning is known; anything else is sent as its number so it shows as a difference.
+# Insta stores the video mode as Blackmagic's four-letter mode code packed into a number (1214854704 = 0x48693630 = "Hi60" = 1080i60).
+# LEARN: the table below is ORDINAL (case kept apart). Blackmagic uses "Hp59" for 1080p59.94 and "hp59" for 720p59.94; a normal PowerShell hashtable ignores case, would
+# treat those as one key, and would silently report a 720p channel as 1080p. A lookup table is only as exact as the comparison it uses.
+$Insta52ModeNames = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+foreach ($pair in @(
+        @("Hi50", "1080i50"), @("Hi59", "1080i59.94"), @("Hi60", "1080i60"),
+        @("Hp25", "1080p25"), @("Hp29", "1080p29.97"), @("Hp30", "1080p30"), @("Hp50", "1080p50"), @("Hp59", "1080p59.94"), @("Hp60", "1080p60"),
+        @("hp50", "720p50"), @("hp59", "720p59.94"), @("hp60", "720p60"))) { $Insta52ModeNames.Add($pair[0], $pair[1]) }
+$Insta52ConnectionNames = @{ 1 = "SDI" }               # Insta's VideoOutputConnection, as set in its DeckLink Output dialog on MAIN 2026-12-08
+$Insta52PixelFormatNames = @{ 1 = "8-bit YUV 4:2:2" }   # Insta's PixelFormat, same source
+
+function ConvertFrom-Insta52FourCC {
+    # Four ASCII letters packed big-endian into a number. $null for anything that is not a whole number holding four printable letters (never a guess).
+    param($Value)
+    if (-not ($Value -is [int] -or $Value -is [long])) { return $null }
+    $n = [long]$Value
+    if ($n -lt 0 -or $n -gt 4294967295) { return $null }
+    $code = -join @(24, 16, 8, 0 | ForEach-Object { [char](($n -shr $_) -band 0xFF) })
+    if ($code -cnotmatch '^[\x20-\x7E]{4}$') { return $null }
+    return $code
+}
+
+function Read-Insta52Output {
+    # One channel's DeckLink output settings as Insta saved them. status: "ok", "missing" (no settings file) or "unreadable"; with anything but "ok" only the status is sent.
+    # Read the same way as the state files: shared, never written. Read whether or not Insta is running: this is its saved setup, not its live state.
+    param([string]$Root, [string]$Channel)
+    try {
+        $deckText = Read-SharedText -Path (Join-Path $Root "$Channel\Settings\decklink-output.json")
+        if ($null -eq $deckText) { return [PSCustomObject]@{ status = "missing" } }
+        $deck = $deckText | ConvertFrom-Json
+        # Enabled must be a real true/false: text like "true" is a file that makes no sense, and a switched-off output must never be read as on.
+        if (-not ($deck.Enabled -is [bool])) { throw "Enabled is not true or false" }
+        $modeCode = ConvertFrom-Insta52FourCC $deck.DisplayModeId
+        $videoMode = $null
+        if ($null -ne $modeCode) { $videoMode = $(if ($Insta52ModeNames.ContainsKey($modeCode)) { $Insta52ModeNames[$modeCode] } else { $modeCode }) }
+        elseif ($null -ne $deck.DisplayModeId) { $videoMode = "mode $($deck.DisplayModeId)" }
+        $connection = $null
+        if ($null -ne $deck.VideoOutputConnection) {
+            $c = [int]$deck.VideoOutputConnection     # [int] so the lookup matches: a hashtable keeps Int32 1 and Int64 1 apart
+            $connection = $(if ($Insta52ConnectionNames.ContainsKey($c)) { $Insta52ConnectionNames[$c] } else { "connection $c" })
+        }
+        $pixelFormat = $null
+        if ($null -ne $deck.PixelFormat) {
+            $p = [int]$deck.PixelFormat
+            $pixelFormat = $(if ($Insta52PixelFormatNames.ContainsKey($p)) { $Insta52PixelFormatNames[$p] } else { "format $p" })
+        }
+    }
+    catch { return [PSCustomObject]@{ status = "unreadable" } }
+    # The program preset is context only (what Insta renders before the card converts it). A missing or broken file leaves it null and never makes the output unreadable.
+    $programFormat = $null
+    try {
+        $programText = Read-SharedText -Path (Join-Path $Root "$Channel\Settings\ProgramOutput.json")
+        if ($null -ne $programText) {
+            $preset = ($programText | ConvertFrom-Json).PresetId
+            if ($preset -is [string] -and $preset) { $programFormat = $preset }
+        }
+    }
+    catch { $programFormat = $null }
+    return [PSCustomObject][ordered]@{
+        status          = "ok"
+        enabled         = $deck.Enabled
+        device          = $(if ($deck.DeviceDisplayName -is [string]) { $deck.DeviceDisplayName } else { $null })
+        connection      = $connection
+        video_mode      = $videoMode
+        video_mode_code = $modeCode
+        pixel_format    = $pixelFormat
+        embedded_audio  = $(if ($deck.EnableEmbeddedAudio -is [bool]) { $deck.EnableEmbeddedAudio } else { $null })
+        audio_channels  = $(if ($deck.AudioChannelCount -is [int] -or $deck.AudioChannelCount -is [long]) { [int]$deck.AudioChannelCount } else { $null })
+        program_format  = $programFormat
+    }
+}
+
+function Get-Insta52Instances {
+    # The heartbeat's instances for Insta 5.2.0, in the same shape the old path sends (feed, engine_present, now_playing, advancing, advance_age_seconds), so Core needs no change.
+    # Launcher fields are left out: Core only reacts to launcher_present when it is false. $Bindings (the old path's remembered pairs) is passed back untouched.
+    param([int]$ProcessCount, [string]$Root, [datetime]$NowUtc, $Bindings)
+    $channels = @{}
+    $freshBy = [ordered]@{}
+    foreach ($feed in $Insta52Channels.Keys) {
+        $channels[$feed] = Read-Insta52Channel -Root $Root -Channel $Insta52Channels[$feed] -NowUtc $NowUtc
+        $freshBy[$feed] = ($channels[$feed].status -eq "ok" -and $channels[$feed].fresh)
+    }
+    $presence = Resolve-Insta52Presence -ProcessCount $ProcessCount -FreshByFeed $freshBy
+    $instances = @()
+    $verdicts = [ordered]@{}
+    $i = 0
+    foreach ($feed in $Insta52Channels.Keys) {
+        $motion = $null
+        $schedule = $null
+        $ch = $channels[$feed]
+        $present = $presence[$feed]
+        $check = Test-Insta52ChannelName -Feed $feed -ChannelName $ch.channel_name
+        $instance = [ordered]@{
+            instance_index          = $i
+            feed                    = $feed
+            insta_version           = "5.2.0"
+            state_source            = "session_state"
+            insta_channel           = $ch.channel
+            insta_channel_name      = $ch.channel_name
+            binding_check           = $(if ($null -eq $check) { "no-name" } elseif ($check) { "agrees" } else { "disagrees" })
+            engine_present          = $present
+            player_state            = $(if ($null -eq $present) { "unknown" } elseif ($present) { "running" } else { "down" })
+            state_status            = $ch.status
+            state_saved_utc         = $(if ($null -ne $ch.saved_utc) { $ch.saved_utc.ToString("o") } else { $null })
+            state_age_seconds       = $(if ($null -ne $ch.age_s) { [math]::Round($ch.age_s, 1) } else { $null })
+            transport_state         = "unknown"
+            advance_alarm_confirmed = $false
+            output                  = Read-Insta52Output -Root $Root -Channel $Insta52Channels[$feed]
+        }
+        if ($present -is [bool] -and -not $present) {
+            $script:Insta52Track.Remove($feed)            # a replacement Insta starts a fresh measurement
+        }
+        else {
+            $item = Get-Insta52Item -Channel $ch
+            $motion = Update-Insta52Motion -State $script:Insta52Track -Feed $feed -Channel $ch -Item $item -NowUtc $NowUtc
+            $schedule = Get-Insta52ScheduleOnAir -Root $Root -Channel $Insta52Channels[$feed] -NowUtc $NowUtc
+            if ($schedule.mode -eq "schedule") {
+                # A program schedule is on air: the Main Playlist file's transport and position mean nothing (it says Stopped while its position counts), so no claim is made
+                # about motion (advancing stays null, so Core makes no pause marks) and the item is named and timed from the schedule's own playlist and the PlayLog.
+                $scheduled = $schedule.item
+                $instance["transport_state"] = "unknown"
+                $instance["advancing"] = $null
+                $instance["advance_age_seconds"] = 0
+                $instance["now_playing"] = [PSCustomObject][ordered]@{
+                    filename    = $scheduled.filename
+                    result      = "Insta schedule item " + ($scheduled.index + 1)
+                    duration    = $(if ($null -ne $scheduled.duration_s) { Format-Insta52Clock -Seconds $scheduled.duration_s } else { "" })
+                    duration_s  = $scheduled.duration_s
+                    started_utc = $scheduled.started_utc.ToString("o")
+                    next        = $scheduled.next
+                }
+            }
+            else {
+                $instance["transport_state"] = $motion.transport_state
+                $instance["advancing"] = $motion.advancing
+                $instance["advance_age_seconds"] = $motion.advance_age_seconds
+                if ($motion.pause_quiet) {
+                    $instance["pause_quiet"] = $true
+                    $instance["pause_quiet_age_seconds"] = $motion.advance_age_seconds
+                }
+                if ($null -ne $item) {
+                    $instance["now_playing"] = [PSCustomObject][ordered]@{
+                        filename    = $item.filename
+                        result      = "Insta playlist item " + ($item.index + 1)
+                        duration    = $item.duration
+                        duration_s  = $item.duration_s
+                        started_utc = $(if ($item.timed) { $motion.started_utc } else { $null })
+                        next        = $item.next
+                    }
+                }
+            }
+        }
+        try { $verdicts[$feed] = Get-Insta52Verdict -Channel $ch -Motion $motion -Schedule $schedule -Present $present -NowUtc $NowUtc }
+        catch { $verdicts[$feed] = New-Insta52Verdict -Verdict "unknown" -Reason "verdict_error" }
+        if ($check -eq $false) {
+            $warnKey = "{0}|{1}" -f $feed, $ch.channel_name
+            if (-not $script:Insta52NameWarned.ContainsKey($warnKey)) {
+                $script:Insta52NameWarned[$warnKey] = $true
+                Write-Log ("WARNING: Insta's Channel Name on {0} is '{1}', which does not look like '{2}'. The sender still reports {0} as {2} (its setting); check which channel is which." -f $ch.channel, $ch.channel_name, $feed)
+            }
+        }
+        $instances += [PSCustomObject]$instance
+        $i++
+    }
+    return @{ instances = $instances; extra_count = [math]::Max(0, $ProcessCount - $Insta52Channels.Count); bindings = $Bindings; verdicts = $verdicts }
+}
+#endregion insta52
+
+#region insta52-standstill
+# This part is its own region on purpose: the insta52 region above only ever READS Insta's files (a test enforces that), while this one also keeps one small file of its own
+# (the events it has told Core are open), in the sender's own state folder and nowhere near Insta's.
+# ---- Standstill events and the schedule reader (the unpublished design notes section 10) ------------------------------------------------------------------------
+# The same event contract SITE-B's detector uses (the unpublished design notes): POST /event, severity warning, detail {"phase":"ongoing","ongoing_s":N,"feed":"usa"}, the first post
+# once the fault is 15 s old, repeated every 30 s, closed with {"phase":"end","duration_s":N}. Core turns that into the 45 s yellow and 60 s red ladder itself, matches the tile
+# through detail.feed, and lets an unrefreshed marker fade to "Unconfirmed" after 120 s. This sender still sends NO activity_monitor block and never confirms an advance alarm, so a
+# red here clears as soon as the fault ends (the 2026-12-07 lesson in Get-ActivityMonitorBlock stays true).
+# LEARN: every question gets THREE answers, not two: fault, fine, or "cannot tell". Only a proven fault opens an event; "cannot tell" opens nothing and keeps what is already open.
+# A detector that turns doubt into an alarm teaches the operators to ignore it.
+# Event names must contain a word Core's _event_status knows (paused, frozen, not_advancing ...); an unknown name is silently no alarm at all.
+$Insta52EventFirstSeconds = 15.0         # a fault younger than this is not posted (the same 15 s as SITE-B's pause rule)
+$Insta52EventRepeatSeconds = 30.0        # the refresh that keeps Core's marker from fading to Unconfirmed
+$Insta52HungSeconds = 30.0               # Insta has not saved its state for this long while its process is running
+$Insta52OverrunToleranceSeconds = 75.0   # measured on MAIN 2026-12-08: of 98 schedule items, one played 71.2 s and one 14.2 s longer than its listed length, with no pause or event logged
+$Insta52OpenExpirySeconds = 1800.0       # Core ignores a marker nobody refreshed for 30 minutes, so a close that could not be sent for that long is dropped
+$Insta52OperatorEventPattern = 'Play Now|Stop|Pause|Skip|Jump|Next|Prev|Seek|Resume|Playback|Schedule (End|Cancel|Abort)'
+$script:Insta52Open = @{}                # feed -> the event Core has been told is open: type, cause, fault_start_utc, last_post_utc, force_end
+$script:Insta52OpenPath = $null
+$script:Insta52FileCache = @{}           # path -> what the file held when it last changed (size and write time), so a 100-line log is not parsed every 10 s
+$script:Insta52VerdictNoted = @{}
+
+function Read-Insta52JsonLines {
+    # The lines of a JSON-lines file as objects. A line that does not parse (Insta is appending to it right now) is skipped; the next read sees the whole line.
+    param([string]$Path)
+    $info = [IO.FileInfo]::new($Path)
+    $key = "{0}|{1}" -f $info.Length, $info.LastWriteTimeUtc.Ticks
+    $cached = $script:Insta52FileCache[$Path]
+    if ($null -ne $cached -and $cached.key -eq $key) { return $cached.rows }
+    $text = Read-SharedText -Path $Path
+    $rows = New-Object System.Collections.ArrayList
+    if ($null -ne $text) {
+        foreach ($line in ($text -split "`r?`n")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try { [void]$rows.Add(($line | ConvertFrom-Json)) } catch { }
+        }
+    }
+    $script:Insta52FileCache[$Path] = @{ key = $key; rows = $rows.ToArray() }
+    return $script:Insta52FileCache[$Path].rows
+}
+
+function Get-Insta52NewestFiles {
+    # The newest $Count files of a log folder (they are named by date, so the name order is the time order). Empty when the folder does not exist.
+    param([string]$Dir, [int]$Count)
+    if (-not [IO.Directory]::Exists($Dir)) { return @() }
+    return @([IO.Directory]::GetFiles($Dir, "*.jsonl") | Sort-Object | Select-Object -Last $Count)
+}
+
+function Read-Insta52PlayLogRows {
+    # What Insta has FINISHED playing on one channel, oldest first: from the two newest PlayLog files (a row is filed under the day it STARTED, and a schedule runs across
+    # midnight). A row is written when its item ends, never while it plays. Times are converted to UTC from the offset each row carries.
+    param([string]$Root, [string]$Channel)
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($file in (Get-Insta52NewestFiles -Dir (Join-Path $Root "$Channel\Logs\PlayLog") -Count 2)) {
+        foreach ($raw in @(Read-Insta52JsonLines -Path $file)) {
+            $start = ConvertTo-Insta52Utc $raw.StartTime
+            $end = ConvertTo-Insta52Utc $raw.EndTime
+            if ($null -eq $start -or $null -eq $end) { continue }
+            $startText = if ($raw.StartTime -is [string]) { $raw.StartTime } else { $raw.StartTime.ToString("o") }
+            [void]$rows.Add([PSCustomObject]@{ start_utc = $start; end_utc = $end; local_date = $startText.Substring(0, 10); source = [string]$raw.Source
+                                               parent = [string]$raw.ParentPlaylist; name = [string]$raw.ItemName; status = [string]$raw.Status })
+        }
+    }
+    return @($rows | Sort-Object end_utc)
+}
+
+function Test-Insta52OperatorActed {
+    # Did an operator do something that moves what is on air (Play Now, stop, skip ...) between $SinceUtc and $UntilUtc? Then the schedule's own order no longer says what is playing.
+    param([string]$Root, [string]$Channel, [datetime]$SinceUtc, [datetime]$UntilUtc)
+    foreach ($file in (Get-Insta52NewestFiles -Dir (Join-Path $Root "$Channel\Logs\EventLog") -Count 2)) {
+        foreach ($raw in @(Read-Insta52JsonLines -Path $file)) {
+            $at = ConvertTo-Insta52Utc $raw.Timestamp
+            if ($null -ne $at -and $at -gt $SinceUtc -and $at -le $UntilUtc -and ([string]$raw.Event) -match $Insta52OperatorEventPattern) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-Insta52ParentItems {
+    # The ENABLED items of the playlist that the day's custom schedule plays, found from the schedule file (its item's source path). items is $null, with a reason, when the files
+    # do not say. Only the CustomBlock kind seen on MAIN is understood; any other kind is "cannot tell", never a guess.
+    param([string]$Root, [string]$Channel, [string]$Date, [string]$ParentLeaf)
+    $dir = Join-Path $Root "$Channel\Schedule"
+    $kind = Read-SharedText -Path (Join-Path $dir "${Date}_ActiveProgramScheduleType.txt")
+    if ($null -eq $kind -or $kind.Trim() -ne "CustomBlock") { return @{ items = $null; reason = "schedule_type" } }
+    $bpsText = Read-SharedText -Path (Join-Path $dir "${Date}_CustomProgramSchedule.bps")
+    if ($null -eq $bpsText) { return @{ items = $null; reason = "schedule_file_missing" } }
+    $bps = $bpsText | ConvertFrom-Json
+    if ($bps.enabled -ne $true) { return @{ items = $null; reason = "schedule_disabled" } }
+    foreach ($block in @($bps.blocks)) {
+        if ($block.enabled -ne $true) { continue }
+        foreach ($entry in @($block.items)) {
+            if ($entry.enabled -eq $false -or [IO.Path]::GetFileName([string]$entry.source) -ine $ParentLeaf) { continue }
+            $path = [string]$entry.source
+            $info = [IO.FileInfo]::new($path)
+            if (-not $info.Exists) { return @{ items = $null; reason = "playlist_missing" } }
+            $key = "{0}|{1}" -f $info.Length, $info.LastWriteTimeUtc.Ticks
+            $cached = $script:Insta52FileCache[$path]
+            if ($null -eq $cached -or $cached.key -ne $key) {
+                $parsed = (Read-SharedText -Path $path) | ConvertFrom-Json
+                $script:Insta52FileCache[$path] = @{ key = $key; rows = @($parsed.items | Where-Object { $_.enabled -ne $false }) }
+            }
+            return @{ items = @($script:Insta52FileCache[$path].rows); reason = "ok" }
+        }
+    }
+    return @{ items = $null; reason = "schedule_file_unmatched" }
+}
+
+function Get-Insta52ScheduleOnAir {
+    # Is a program schedule on air on this channel, and which item? While one is, the Main Playlist's own file is NOT the truth: it says Stopped while its position keeps
+    # counting (seen on MAIN 2026-12-08). Insta's ScheduleOccurrenceHistory is no help either: it still showed 12-08's block "running" on 12-10. What can be trusted is
+    # the PlayLog (what has finished) plus the schedule's own playlist: the item on air is the next one in that playlist after the rows already logged, and it started when
+    # the last row ended. mode: "schedule" (item says which), "main" (no schedule on air), "unknown" (reason says why; nothing downstream may alarm on it).
+    param([string]$Root, [string]$Channel, [datetime]$NowUtc)
+    $answer = [ordered]@{ mode = "unknown"; reason = "unreadable"; item = $null }
+    try {
+        $rows = @(Read-Insta52PlayLogRows -Root $Root -Channel $Channel)
+        if ($rows.Count -eq 0) { $answer.mode = "main"; $answer.reason = "no_rows"; return $answer }
+        $last = $rows[$rows.Count - 1]
+        if (-not $last.source.StartsWith("Program Schedule", [StringComparison]::OrdinalIgnoreCase)) { $answer.mode = "main"; $answer.reason = "last_row_main_playlist"; return $answer }
+        $first = $rows.Count - 1
+        while ($first -gt 0 -and $rows[$first - 1].source -eq $last.source -and $rows[$first - 1].parent -eq $last.parent) { $first-- }
+        $plan = Get-Insta52ParentItems -Root $Root -Channel $Channel -Date $rows[$first].local_date -ParentLeaf $last.parent
+        if ($null -eq $plan.items) { $answer.reason = $plan.reason; return $answer }
+        $items = @($plan.items)
+        $done = $rows.Count - $first
+        for ($i = 0; $i -lt $done; $i++) {
+            # Every logged row must be the schedule's item in the same place. One that is not (a skipped item, a different playlist) means the order cannot be trusted.
+            if ($i -ge $items.Count -or $rows[$first + $i].name -ne [string]$items[$i].name) { $answer.reason = "order_mismatch"; return $answer }
+        }
+        if ($done -ge $items.Count) { $answer.mode = "main"; $answer.reason = "schedule_finished"; return $answer }     # (the last item is logged "Stopped" when the schedule ends: that is the normal end)
+        if ($last.status -ne "Completed") { $answer.reason = "last_item_not_completed"; return $answer }
+        if (Test-Insta52OperatorActed -Root $Root -Channel $Channel -SinceUtc $last.end_utc.AddSeconds(-1) -UntilUtc $NowUtc) { $answer.reason = "operator_action"; return $answer }
+        $row = $items[$done]
+        $duration = $null
+        if (([string]$row.type) -ieq "media" -and $null -ne $row.sourceDurationTicks) {
+            $outTicks = if ($null -ne $row.outPointTicks) { [double]$row.outPointTicks } else { [double]$row.sourceDurationTicks }
+            $inTicks = if ($null -ne $row.inPointTicks) { [double]$row.inPointTicks } else { 0.0 }
+            if ($outTicks - $inTicks -gt 0) { $duration = [math]::Round(($outTicks - $inTicks) / $Insta52TicksPerSecond, 1) }
+        }
+        $next = if ($done + 1 -lt $items.Count) { [string]$items[$done + 1].name } else { $null }
+        $answer.mode = "schedule"
+        $answer.reason = "block_running"
+        $answer.item = [ordered]@{ index = $done; filename = [string]$row.name; duration_s = $duration; started_utc = $last.end_utc; next = $next }
+    }
+    catch { $answer.mode = "unknown"; $answer.reason = "unreadable"; $answer.item = $null }
+    return $answer
+}
+
+function New-Insta52Verdict {
+    param([string]$Verdict, [string]$Type = "", [string]$Cause = "", [double]$Age = 0.0, [string]$Reason = "")
+    return [ordered]@{ verdict = $Verdict; type = $Type; cause = $Cause; age_s = [math]::Round($Age, 1); reason = $Reason }
+}
+
+function Get-Insta52Verdict {
+    # One channel, one answer: "fault" (type, cause and how long), "ok", or "unknown". Pure: everything it needs is passed in.
+    #   $Channel  Read-Insta52Channel's answer      $Motion  Update-Insta52Motion's answer ($null when the process is not running)
+    #   $Schedule Get-Insta52ScheduleOnAir's answer $Present Resolve-Insta52Presence's answer for this feed ($true, $false or $null)
+    param($Channel, $Motion, $Schedule, $Present, [datetime]$NowUtc)
+    if ($Present -is [bool] -and -not $Present) { return New-Insta52Verdict -Verdict "ok" -Reason "player_not_running" }      # that is Core's Player Down, not a standstill
+    if ($null -eq $Present) { return New-Insta52Verdict -Verdict "unknown" -Reason "presence_unknown" }
+    if ($null -eq $Channel -or $Channel.status -ne "ok") { return New-Insta52Verdict -Verdict "unknown" -Reason "state_file_$($Channel.status)" }
+    if (-not $Channel.fresh) {
+        # Insta is running but has stopped saving its state: hung, or about to be.
+        if ($Channel.age_s -ge $Insta52HungSeconds) { return New-Insta52Verdict -Verdict "fault" -Type "playout_frozen" -Cause "state_not_saved" -Age $Channel.age_s }
+        return New-Insta52Verdict -Verdict "unknown" -Reason "state_save_late"
+    }
+    if ($null -eq $Motion) { return New-Insta52Verdict -Verdict "unknown" -Reason "no_motion" }
+    if ($Schedule.mode -eq "unknown") { return New-Insta52Verdict -Verdict "unknown" -Reason ("schedule_" + $Schedule.reason) }
+    if ($Schedule.mode -eq "schedule") {
+        # The Main Playlist file means nothing now. The only thing left to check is whether the item on air has run far past its length.
+        $item = $Schedule.item
+        if ($null -eq $item.duration_s) { return New-Insta52Verdict -Verdict "unknown" -Reason "untimed_item" }
+        $over = ($NowUtc - $item.started_utc).TotalSeconds - $item.duration_s - $Insta52OverrunToleranceSeconds
+        if ($over -gt 0) { return New-Insta52Verdict -Verdict "fault" -Type "playout_not_advancing" -Cause "overrun" -Age $over }
+        return New-Insta52Verdict -Verdict "ok" -Reason "within_length"
+    }
+    $age = [double]$Motion.advance_age_seconds
+    switch ($Motion.transport_state) {
+        "paused" { return New-Insta52Verdict -Verdict "fault" -Type "playout_paused" -Cause "paused" -Age $age }
+        "stopped" {
+            # A stopped channel's position does not move. If it moved within the last 15 s the file is contradicting itself: say nothing.
+            if ($Motion.advancing -eq $true) { return New-Insta52Verdict -Verdict "unknown" -Reason "stopped_but_moving" }
+            return New-Insta52Verdict -Verdict "fault" -Type "playout_not_advancing" -Cause "stopped" -Age $age
+        }
+        "playing" {
+            if ($Motion.advancing -eq $false) { return New-Insta52Verdict -Verdict "fault" -Type "playout_frozen" -Cause "position_still" -Age $age }
+            return New-Insta52Verdict -Verdict "ok" -Reason "advancing"
+        }
+    }
+    return New-Insta52Verdict -Verdict "unknown" -Reason "transport_unknown"
+}
+
+function Get-Insta52EventPlan {
+    # What to tell Core this cycle, given what Core has been told so far ($Open) and the verdicts. Pure: it changes nothing; Set-Insta52EventResult records each post
+    # that really went out. Order matters: a close for the old event comes before the open of a different one.
+    # LEARN: PowerShell variable names ignore case, so a local $open silently overwrote the parameter $Open here. Keep a local and a parameter apart by more than their capitals.
+    param([hashtable]$Open, $Verdicts, [datetime]$NowUtc)
+    $plan = @()
+    $feeds = @($Open.Keys) + @($Verdicts.Keys | Where-Object { -not $Open.ContainsKey($_) })
+    foreach ($feed in $feeds) {
+        $current = $Open[$feed]
+        $verdict = $Verdicts[$feed]
+        $lasted = $(if ($null -ne $current) { [int][math]::Round(($NowUtc - $current.fault_start_utc).TotalSeconds) } else { 0 })
+        if ($null -ne $current -and $current.force_end) {
+            $plan += [PSCustomObject]@{ feed = $feed; kind = "end"; type = $current.type; detail = [ordered]@{ phase = "end"; duration_s = $lasted; feed = $feed; cause = $current.cause } }
+            continue
+        }
+        if ($null -eq $verdict -or $verdict.verdict -eq "unknown") { continue }
+        if ($verdict.verdict -eq "ok") {
+            if ($null -ne $current) { $plan += [PSCustomObject]@{ feed = $feed; kind = "end"; type = $current.type; detail = [ordered]@{ phase = "end"; duration_s = $lasted; feed = $feed; cause = $current.cause } } }
+            continue
+        }
+        if ($null -ne $current -and $current.type -ne $verdict.type) {
+            $plan += [PSCustomObject]@{ feed = $feed; kind = "end"; type = $current.type; detail = [ordered]@{ phase = "end"; duration_s = $lasted; feed = $feed; cause = $current.cause } }
+            $current = $null
+        }
+        if ($null -eq $current) {
+            if ($verdict.age_s -lt $Insta52EventFirstSeconds) { continue }
+            $start = $NowUtc.AddSeconds(0 - $verdict.age_s)
+            $plan += [PSCustomObject]@{ feed = $feed; kind = "open"; type = $verdict.type; cause = $verdict.cause; fault_start_utc = $start
+                                        detail = [ordered]@{ phase = "ongoing"; ongoing_s = [int][math]::Round($verdict.age_s); feed = $feed; cause = $verdict.cause } }
+        }
+        elseif ($null -eq $current.last_post_utc -or ($NowUtc - $current.last_post_utc).TotalSeconds -ge $Insta52EventRepeatSeconds) {
+            $plan += [PSCustomObject]@{ feed = $feed; kind = "refresh"; type = $current.type; detail = [ordered]@{ phase = "ongoing"; ongoing_s = $lasted; feed = $feed; cause = $current.cause } }
+        }
+    }
+    return $plan
+}
+
+function Set-Insta52EventResult {
+    # Records one post. A post that failed changes nothing, so the same one is planned again next cycle.
+    param([hashtable]$Open, $Post, [bool]$Ok, [datetime]$NowUtc)
+    if (-not $Ok) { return }
+    switch ($Post.kind) {
+        "open" { $Open[$Post.feed] = @{ type = $Post.type; cause = $Post.cause; fault_start_utc = $Post.fault_start_utc; last_post_utc = $NowUtc; force_end = $false } }
+        "refresh" { $Open[$Post.feed].last_post_utc = $NowUtc }
+        "end" { $Open.Remove($Post.feed) }
+    }
+}
+
+function Save-Insta52OpenState {
+    # What Core has been told is open, kept on disk so a restart of this sender can close it (otherwise it would sit on the tile until it faded to Unconfirmed).
+    param([hashtable]$Open, [string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    try {
+        $rows = @($Open.Keys | ForEach-Object { [ordered]@{ feed = $_; type = $Open[$_].type; cause = $Open[$_].cause; fault_start_utc = $Open[$_].fault_start_utc.ToString("o")
+                                                            last_post_utc = $(if ($null -ne $Open[$_].last_post_utc) { $Open[$_].last_post_utc.ToString("o") } else { $null }) } })
+        $dir = Split-Path -Parent $Path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [IO.File]::WriteAllText($Path, (ConvertTo-Json -InputObject $rows -Depth 4), (New-Object System.Text.UTF8Encoding $false))
+    }
+    catch { Write-Log "NOTE: could not save the open standstill events ($($_.Exception.Message))." }
+}
+
+function Initialize-Insta52Events {
+    # At start: every event the previous run left open is marked for closing (the close is sent on the first good cycle). If the fault is still there it simply opens again.
+    param([string]$Path)
+    $script:Insta52Open = @{}
+    $script:Insta52OpenPath = $Path
+    try {
+        $text = Read-SharedText -Path $Path
+        if ($null -eq $text -or [string]::IsNullOrWhiteSpace($text)) { return }
+        $parsed = $text | ConvertFrom-Json          # assigned first: Windows PowerShell 5.1 hands a JSON array down the pipeline as ONE object
+        foreach ($row in @($parsed)) {
+            $start = ConvertTo-Insta52Utc $row.fault_start_utc
+            if ([string]::IsNullOrWhiteSpace([string]$row.feed) -or $null -eq $start) { continue }
+            $script:Insta52Open[[string]$row.feed] = @{ type = [string]$row.type; cause = [string]$row.cause; fault_start_utc = $start; last_post_utc = (ConvertTo-Insta52Utc $row.last_post_utc); force_end = $true }
+        }
+    }
+    catch { Write-Log "NOTE: the open standstill events from the last run could not be read ($($_.Exception.Message)); they fade on Core by themselves." }
+}
+
+function Get-Insta52EventUrls {
+    # The /event addresses next to the heartbeat ones: the same host, the same fallback, the same key.
+    param([string[]]$HeartbeatUrls)
+    return @($HeartbeatUrls | ForEach-Object { $_ -replace '/heartbeat/?$', '/event' })
+}
+
+function Send-Insta52Event {
+    param([string[]]$Urls, [string]$Type, $Detail, [string]$Token)
+    $body = [ordered]@{ hostname = $env:COMPUTERNAME; event_type = $Type; severity = "warning"; timestamp = [DateTime]::UtcNow.ToString("o"); detail = $Detail }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Depth 5 -Compress))
+    $sent = Send-Heartbeat -Urls $Urls -BodyBytes $bytes -Token $Token       # the same posting code as the heartbeat; only the address differs
+    return [bool]$sent.ok
+}
+
+function Write-Insta52VerdictNote {
+    # One log line when a channel's verdict CHANGES, never one per cycle.
+    param($Verdicts)
+    foreach ($feed in $Verdicts.Keys) {
+        $v = $Verdicts[$feed]
+        $key = "{0}|{1}|{2}" -f $v.verdict, $v.type, $(if ($v.verdict -eq "unknown") { $v.reason } else { $v.cause })
+        if ($script:Insta52VerdictNoted[$feed] -eq $key) { continue }
+        $script:Insta52VerdictNoted[$feed] = $key
+        if ($v.verdict -eq "fault") { Write-Log ("STANDSTILL {0}: {1} ({2}) for {3} s." -f $feed, $v.type, $v.cause, [int]$v.age_s) }
+        elseif ($v.verdict -eq "unknown") { Write-Log ("NOTE: {0} cannot be judged for standstill right now ({1}); no event is opened or changed on that." -f $feed, $v.reason) }
+        else { Write-Log ("{0}: no standstill ({1})." -f $feed, $v.reason) }
+    }
+}
+
+function Invoke-Insta52Events {
+    # Runs one cycle of events, called only right after a heartbeat Core accepted. At most two posts per cycle and none after a failed one, so a sick network costs one
+    # timeout, not a pile of them. Never throws into the loop. $Poster takes (type, detail) and returns whether Core accepted it.
+    param($Verdicts, [datetime]$NowUtc, [scriptblock]$Poster)
+    try {
+        Write-Insta52VerdictNote -Verdicts $Verdicts
+        foreach ($feed in @($script:Insta52Open.Keys)) {
+            $posted = $script:Insta52Open[$feed].last_post_utc
+            if ($null -ne $posted -and ($NowUtc - $posted).TotalSeconds -gt $Insta52OpenExpirySeconds) { $script:Insta52Open.Remove($feed) }
+        }
+        $changed = $false
+        $sentCount = 0
+        foreach ($post in @(Get-Insta52EventPlan -Open $script:Insta52Open -Verdicts $Verdicts -NowUtc $NowUtc)) {
+            if ($sentCount -ge 2) { break }
+            $ok = $false
+            try { $ok = [bool](& $Poster $post.type $post.detail) } catch { $ok = $false }
+            $sentCount++
+            if ($ok) {
+                Set-Insta52EventResult -Open $script:Insta52Open -Post $post -Ok $true -NowUtc $NowUtc
+                if ($post.kind -ne "refresh") { $changed = $true }
+                Write-Log ("EVENT sent: {0} {1} {2} ({3})." -f $post.feed, $post.kind, $post.type, $post.detail.phase)
+            }
+            else { Write-Log ("NOTE: the {0} event for {1} was not accepted; it is tried again next cycle." -f $post.kind, $post.feed); break }
+        }
+        if ($changed) { Save-Insta52OpenState -Open $script:Insta52Open -Path $script:Insta52OpenPath }
+    }
+    catch { Write-Log "NOTE: the standstill events failed this cycle ($($_.Exception.Message)); the heartbeat is not affected." }
+}
+#endregion insta52-standstill
+
 function Start-HeartbeatLoop {
     Write-Log "Heartbeat sender starting. Listener=$ListenerUrl Fallback=$FallbackListenerUrl Standby=$StandbyListenerUrl Interval=${IntervalSeconds}s Floor=${BusyFloorCores}cores"
 
@@ -1074,10 +2258,19 @@ function Start-HeartbeatLoop {
     }
     Write-Log "Token file loaded from $TokenFile (value not logged)."
 
+    # The encoder login (a one-line file "user:password", locked down like the token file). Without it the encoder reader is simply off; the heartbeat is not affected either way.
+    $EncoderLogin = $null
+    if ($EncoderMonitor) {
+        $EncoderLogin = Read-EncoderLogin -Path $EncoderLoginFile
+        if ($null -eq $EncoderLogin) { Write-Log "NOTE: the encoder reader is off: no usable login in $EncoderLoginFile (the heartbeat is not affected)." }
+        else { Write-Log "Encoder reader on: the four encoders are read every ${EncoderPollSeconds}s with the login from $EncoderLoginFile (value not logged)." }
+    }
+
     $bindingsPath = Join-Path $StateDir "feed-bindings.json"
     $bindings = Read-FeedBindings -Path $bindingsPath
     $lastSaved = ($bindings | ConvertTo-Json -Depth 3 -Compress)
     $watchedPaths = Get-WatchedItemPaths
+    if ($StandstillEvents) { Initialize-Insta52Events -Path (Join-Path $StateDir "insta52-open-events.json") }
 
     while ($true) {
         $signature = $null          # what the watched files looked like just before this cycle reads the playlist; stays $null if that failed
@@ -1086,17 +2279,34 @@ function Start-HeartbeatLoop {
                 $null = Remove-OldLogs -Dir (Join-Path $PSScriptRoot "logs") -KeepDays $LogKeepDays
                 $script:LogPruneDay = (Get-Date).Date
             }
-            $signature = Get-ItemChangeSignature -Paths $watchedPaths          # BEFORE the playlist is read, so a change that lands during this cycle still ends the wait
+            # Which Insta is this? 5.2.0 (InstaPlayout.exe, since 2026-12-07) or the old one, decided every cycle so a return to the old Insta needs no change here.
+            $insta52Count = @(Get-Process -Name $Insta52ProcessName -ErrorAction SilentlyContinue).Count
+            $oldInstaCount = 0
+            if ($insta52Count -eq 0) { $oldInstaCount = @(Get-Process -Name "Insta Playout" -ErrorAction SilentlyContinue).Count }
+            $use52 = Test-Insta52Mode -NewCount $insta52Count -OldCount $oldInstaCount -RootExists (Test-Path -LiteralPath $Insta52Root)
+            if ($use52 -ne $script:Insta52Mode) {
+                if ($use52) { Write-Log "Insta 5.2.0 path: reading each channel's saved state under $Insta52Root (Playout1 = usa, Playout2 = caribbean; Insta 3 and 4 are never read)." }
+                else { Write-Log "Old Insta path: reading the Indytek folders and the Insta Playout process pairs." }
+                $script:Insta52Mode = $use52
+            }
+            # BEFORE the playlist is read, so a change that lands during this cycle still ends the wait
+            if ($use52) { $signature = Get-Insta52IndexSignature -Root $Insta52Root }
+            else { $signature = Get-ItemChangeSignature -Paths $watchedPaths }
             $nowUtc = [DateTime]::UtcNow
-            $found = Get-InstaInstances -Bindings $bindings -NowUtc $nowUtc
+            if ($use52) { $found = Get-Insta52Instances -ProcessCount $insta52Count -Root $Insta52Root -NowUtc $nowUtc -Bindings $bindings }
+            else { $found = Get-InstaInstances -Bindings $bindings -NowUtc $nowUtc }
             $bindings = $found.bindings
             $serialized = ($bindings | ConvertTo-Json -Depth 3 -Compress)
             if ($serialized -ne $lastSaved) { Save-FeedBindings -Path $bindingsPath -Bindings $bindings; $lastSaved = $serialized }
             $instances = @($found.instances)
             if ($found.extra_count -gt 0) {
                 # Informational only. Channels 3 and 4 are confirmed dormant, so this firing at all is worth a human glance.
-                Write-Log "NOTE: $($found.extra_count) extra Insta Playout pair(s) beyond the two live players detected and excluded."
+                $one = ($found.extra_count -eq 1)
+                $extraWhat = if ($use52) { if ($one) { "InstaPlayout.exe process" } else { "InstaPlayout.exe processes" } } else { if ($one) { "Insta Playout pair" } else { "Insta Playout pairs" } }
+                Write-Log "NOTE: $($found.extra_count) extra $extraWhat beyond the two live players detected and excluded."
             }
+            # Sent only on the old path, which can confirm playout and so can release a held alarm (see Get-ActivityMonitorBlock).
+            $activityMonitor = Get-ActivityMonitorBlock -Use52 $use52
             $fields = @{
                 hostname                  = $env:COMPUTERNAME
                 timestamp                 = $nowUtc.ToString("o")
@@ -1104,13 +2314,23 @@ function Start-HeartbeatLoop {
                 instance_count            = $instances.Count
                 instances                 = $instances
                 extra_instances_ignored   = $found.extra_count
-                activity_monitor          = @{ version = 1; model = "engine_cpu_activity"; floor_cores = $BusyFloorCores; startup_grace_seconds = $StartupGraceSeconds }
+                activity_monitor          = $activityMonitor
             }
             if ($SiteCFeedMonitor) {
                 $site_c = Get-SiteCFeedReport -Group $SiteCFeedGroup -Ports $SiteCFeedPorts -LanPrefix $SiteCFeedLanPrefix -MonoSeconds (Get-MonotonicSeconds)
                 $fields.site_c_feed = $site_c
                 $site_cLine = Get-SiteCLogLine -Report $site_c
                 if ($site_cLine) { Write-Log $site_cLine }
+            }
+            if ($EncoderMonitor -and $null -ne $EncoderLogin) {
+                try {
+                    $encoderReport = Get-EncoderStatusReport -Login $EncoderLogin -MonoSeconds (Get-MonotonicSeconds) -PollSeconds $EncoderPollSeconds
+                    if ($null -ne $encoderReport) { $fields.encoder_status = $encoderReport }
+                }
+                catch {
+                    $decision = Get-FailureLogDecision -State $script:EncoderLog -MonoSeconds (Get-MonotonicSeconds)
+                    if ($decision.log) { Write-Log "NOTE: the encoder reader failed ($($_.Exception.Message)); the heartbeat goes without it ($($decision.suppressed) more since the last note)." }
+                }
             }
             $payload = $fields | ConvertTo-Json -Depth 5 -Compress
 
@@ -1140,6 +2360,11 @@ function Start-HeartbeatLoop {
                     Write-Log ("SEND FAILED: $($sent.error)" + $more)
                 }
             }
+            # Standstill events go out only right after a heartbeat Core accepted (so a dead network never costs a second set of timeouts), and never able to fail the loop.
+            if ($sent.ok -and $use52 -and $StandstillEvents -and $null -ne $found.verdicts) {
+                $eventUrls = Get-Insta52EventUrls -HeartbeatUrls (Get-ListenerUrls -Primary $ListenerUrl -Fallback $FallbackListenerUrl)
+                Invoke-Insta52Events -Verdicts $found.verdicts -NowUtc ([DateTime]::UtcNow) -Poster ({ param($type, $detail) Send-Insta52Event -Urls $eventUrls -Type $type -Detail $detail -Token $WatchdogToken }.GetNewClosure())
+            }
         }
         catch {
             Write-Log "LOOP ERROR (non-fatal, continuing): $($_.Exception.Message)"
@@ -1147,7 +2372,7 @@ function Start-HeartbeatLoop {
         # Up to $IntervalSeconds, but an item change (Insta rewriting the playlist or status file) ends it within a couple of seconds. Every one-second step goes through
         # Wait-WithSiteCDrain, so the Site C sockets are emptied once a second exactly as before; with no baseline it is that plain wait for the whole interval.
         if ($null -eq $signature) { Wait-WithSiteCDrain -Seconds $IntervalSeconds }
-        else { $null = Wait-ForItemChangeOrInterval -Baseline $signature -IntervalSeconds $IntervalSeconds -GetSignature { Get-ItemChangeSignature -Paths $watchedPaths } -Sleep { param($seconds) Wait-WithSiteCDrain -Seconds ([math]::Max(1, [int][math]::Round($seconds))) } }
+        else { $null = Wait-ForItemChangeOrInterval -Baseline $signature -IntervalSeconds $IntervalSeconds -GetSignature { if ($use52) { Get-Insta52IndexSignature -Root $Insta52Root } else { Get-ItemChangeSignature -Paths $watchedPaths } } -Sleep { param($seconds) Wait-WithSiteCDrain -Seconds ([math]::Max(1, [int][math]::Round($seconds))) } }
     }
 }
 

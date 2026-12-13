@@ -54,12 +54,16 @@ class World:
         return f"{self.count:06x}"
 
     def do(self, actor, action, minutes=0.0, **args):
+        if action == "done" and actor != SUPER and "cause" not in args and "fix" not in args:
+            args.update(cause="not_found", fix="nothing_needed")                    # a staff person must answer the resolve form; older tests only care about the finish, so it is filled in for them
         row = staff.plan(self.state, actor, action, args, at(minutes), self.node, self.nonce())
         self.rows.append(row)
         return row
 
-    def red(self, studio, minutes, cause="Silence > 60s", display=None, gap=None):
+    def red(self, studio, minutes, cause="Silence > 60s", display=None, gap=None, clip=None):
         kwargs = {} if gap is None else {"gap": gap}
+        if clip is not None:
+            kwargs["clip"] = clip
         row = staff.failure_row(self.state, studio, cause, display or studio, at(minutes), self.node, self.nonce(), **kwargs)
         self.rows.append(row)
         return row
@@ -709,6 +713,118 @@ class DoneTests(unittest.TestCase):
             self.world.do(person("ada"), "done", 7, fid=self.fid, note="")
 
 
+class ResolveFormTests(unittest.TestCase):
+    """His words (2026-11-16): "carry out the best and most professional and convenient option". The resolve form is two choices (what the cause was, what the person did) and an optional note.
+    A staff person must answer both; the super user may; the answers are stored as short keys, validated against fixed lists, and shown as the lists' own words."""
+
+    def setUp(self):
+        self.world = World()
+        self.world.on_shift("ada")
+        self.world.red("MAIN", 1)
+        self.fid = next(iter(self.world.state["failures"]))
+        self.world.do(SUPER, "assign", 2, fid=self.fid, people=["ada"])
+
+    def plan(self, actor, **args):
+        return staff.plan(self.world.state, actor, "done", {"fid": self.fid, **args}, at(5), "CORE", "00ffff")
+
+    def test_a_staff_person_must_choose_a_cause_and_what_they_did(self):
+        for args in ({}, {"cause": "player_stopped"}, {"fix": "restarted_player"}, {"cause": "", "fix": ""}, {"cause": None, "fix": None}):
+            with self.assertRaises(staff.StaffError, msg=args):
+                self.plan(person("ada"), note="x", **args)
+
+    def test_only_listed_choices_are_accepted(self):
+        for cause, fix in (("made_up", "restarted_player"), ("player_stopped", "made_up"), (5, "restarted_player"), (["other"], "restarted_player"), ("Player_Stopped", "restarted_player")):
+            with self.assertRaises(staff.StaffError, msg=(cause, fix)):
+                self.plan(person("ada"), cause=cause, fix=fix, note="x")
+
+    def test_other_needs_the_details_written(self):
+        for cause, fix in (("other", "restarted_player"), ("player_stopped", "other"), ("other", "other")):
+            with self.assertRaises(staff.StaffError, msg=(cause, fix)):
+                self.plan(person("ada"), cause=cause, fix=fix, note="   ")
+            row = self.plan(person("ada"), cause=cause, fix=fix, note="a cable was kicked")
+            self.assertIsNone(staff.row_problem(row))
+
+    def test_the_answers_are_stored_in_the_row_and_survive_the_replay(self):
+        self.world.do(person("ada"), "done", 5, fid=self.fid, cause="clip_or_playlist", fix="fixed_playlist", note="  the playlist had a missing file  ")
+        row = self.world.rows[-1]
+        self.assertEqual(row["data"], {"fid": self.fid, "note": "the playlist had a missing file", "by": "ada", "cause": "clip_or_playlist", "fix": "fixed_playlist"})
+        self.assertIsNone(staff.row_problem(row))
+        done = self.world.state["failures"][self.fid]["done"]
+        self.assertEqual((done["cause"], done["fix"]), ("clip_or_playlist", "fixed_playlist"))
+
+    def test_the_super_user_may_leave_both_out_and_the_row_keeps_the_old_shape(self):
+        row = self.plan(SUPER, note="seen on the picture")
+        self.assertEqual(set(row["data"]), {"fid", "note", "by"})                              # a node that has not been updated still accepts this row
+        self.assertIsNone(staff.row_problem(row))
+
+    def test_the_super_user_may_give_one_answer_and_the_other_stays_empty(self):
+        row = self.plan(SUPER, cause="power_hardware")
+        self.assertEqual((row["data"]["cause"], row["data"]["fix"]), ("power_hardware", ""))
+        self.assertIsNone(staff.row_problem(row))
+        self.world.rows.append(row)
+        done = self.world.state["failures"][self.fid]["done"]
+        self.assertEqual((done["cause"], done["fix"]), ("power_hardware", None))          # empty means "not stated", never a made-up answer
+
+    def test_the_super_user_is_still_held_to_the_list_when_he_does_answer(self):
+        with self.assertRaises(staff.StaffError):
+            self.plan(SUPER, cause="made_up")
+        with self.assertRaises(staff.StaffError):
+            self.plan(SUPER, cause="other", note="")
+
+    def test_an_old_row_without_answers_replays_with_none(self):
+        row = staff.make_row("failure_done", "", {"fid": self.fid, "note": "old", "by": "ada"}, at(5), "CORE", "00aaaa")
+        self.world.rows.append(row)
+        done = self.world.state["failures"][self.fid]["done"]
+        self.assertEqual((done["cause"], done["fix"]), (None, None))
+
+    def test_a_row_from_outside_is_checked_against_the_same_lists(self):
+        good = {"fid": self.fid, "note": "", "by": "ada", "cause": "network", "fix": "fixed_connection"}
+        self.assertIsNone(staff.row_problem(staff.make_row("failure_done", "", good, at(5), "CORE", "00bbbb")))
+        for change in ({"cause": "made_up"}, {"fix": 7}, {"cause": ["network"]}, {"fix": None}, {"cause": "NETWORK"}):
+            data = {**good, **change}
+            self.assertIsNotNone(staff.row_problem(staff.make_row("failure_done", "", data, at(5), "CORE", "00cccc")), change)
+        only_one = {k: v for k, v in good.items() if k != "fix"}
+        self.assertIsNotNone(staff.row_problem(staff.make_row("failure_done", "", only_one, at(5), "CORE", "00dddd")))     # both keys or neither
+        extra = {**good, "extra": "x"}
+        self.assertIsNotNone(staff.row_problem(staff.make_row("failure_done", "", extra, at(5), "CORE", "00eeee")))
+
+    def test_the_finished_list_and_the_reports_show_the_lists_own_words(self):
+        self.world.do(person("ada"), "done", 5, fid=self.fid, cause="encoder_zixi", fix="restarted_encoder", note="")
+        view = staff.staff_view(self.world.state, "ada", at(6))
+        self.assertEqual((view["done"][0]["cause"], view["done"][0]["fix"]), (staff.resolve_label("cause", "encoder_zixi"), staff.resolve_label("fix", "restarted_encoder")))
+        report = staff.incident_reports(self.world.state, at(6))["reports"][0]
+        self.assertEqual((report["done"]["cause"], report["done"]["fix"]), ("Encoder or Zixi problem", "Restarted the encoder"))
+
+    def test_an_old_finished_failure_shows_no_answers_not_empty_words(self):
+        old = World()
+        old.on_shift("ada")
+        old.red("MAIN", 1)
+        fid = next(iter(old.state["failures"]))
+        old.rows.append(staff.make_row("failure_done", "", {"fid": fid, "note": "n", "by": "super"}, at(5), "CORE", "00ffee"))
+        report = staff.incident_reports(old.state, at(6))["reports"][0]
+        self.assertEqual((report["done"]["cause"], report["done"]["fix"]), (None, None))
+        self.assertEqual(staff.staff_view(old.state, "ada", at(6))["done"][0]["cause"], None)
+
+    def test_an_unknown_key_has_no_label_and_no_crash(self):
+        self.assertIsNone(staff.resolve_label("cause", ""))
+        self.assertIsNone(staff.resolve_label("cause", None))
+        self.assertIsNone(staff.resolve_label("cause", "made_up"))
+        self.assertIsNone(staff.resolve_label("nothing", "other"))
+
+    def test_the_lists_are_sound(self):
+        for name, options in (("cause", staff.RESOLVE_CAUSES), ("fix", staff.RESOLVE_FIXES)):
+            keys = [key for key, _label in options]
+            self.assertEqual(len(keys), len(set(keys)), name)
+            self.assertIn("other", keys, name)
+            for key, label in options:
+                self.assertRegex(key, r"^[a-z_]{3,24}$")
+                self.assertTrue(4 <= len(label) <= 60, label)
+                self.assertNotIn(chr(0x2014), label)                                        # his standing rule: no em dash, no section sign, no emoji
+                self.assertNotIn(chr(0xA7), label)
+                self.assertTrue(label.isascii(), label)
+        self.assertEqual(staff.resolve_options(), {"causes": [{"key": k, "label": l} for k, l in staff.RESOLVE_CAUSES], "fixes": [{"key": k, "label": l} for k, l in staff.RESOLVE_FIXES]})
+
+
 class AcknowledgeTests(unittest.TestCase):
     """The "I am on it" button (his spec of 2026-11-04). A person on shift says they have seen an open failure. It records WHO responded and WHEN, so it is kept for every person who
     presses (not only the first), once each, and it never assigns the failure and never lets anyone mark it Done."""
@@ -1009,11 +1125,12 @@ class ViewTests(unittest.TestCase):
         world.do(person("ada"), "acknowledge", 9, fid=fid)
         self.assertEqual(staff.staff_view(world.state, "ada", at(10))["failures"][0]["seen"][0]["after_s"], 480.0)
 
-    def test_the_finished_list_keeps_its_old_shape(self):
+    def test_the_finished_list_has_its_old_keys_and_the_two_answers(self):
         world, fid = self.seen_world()
         world.do(SUPER, "done", 7, fid=fid, note="")
         done = staff.staff_view(world.state, "kemi", at(8))["done"][0]
-        self.assertEqual(sorted(done), ["display", "done_at", "done_by", "fid", "note", "studio"])
+        self.assertEqual(sorted(done), ["cause", "display", "done_at", "done_by", "fid", "fix", "note", "studio"])
+        self.assertEqual((done["cause"], done["fix"]), (None, None))                        # the super user left both out: no words, never an empty label
 
     def test_lists_are_capped(self):
         world = World()
@@ -1129,6 +1246,7 @@ class RowValidationTests(unittest.TestCase):
         world.do(person("ada"), "done", 6, fid=fid, note="ok")
         world.do(person("ada"), "finish_shift", 7)
         world.do(SUPER, "reset_password", 8, username="ada", password_hash=HASH2)
+        world.do(SUPER, "make_admin", 8.5, username="ada")
         world.do(SUPER, "disable_person", 9, username="ada")
         world.do(SUPER, "delete_person", 9.5, username="ada")
         return world.rows
@@ -1184,6 +1302,476 @@ class BrokenInputTests(unittest.TestCase):
                         staff.plan(world.state, actor, action, args, at(1), "CORE", "00000a")
                     except staff.StaffError:
                         pass
+
+
+class ClipOfAFailureTests(unittest.TestCase):
+    """2026-11-16: the failure remembers the clip that was playing when the alarm began (the incident report shows it). A row without a clip stays valid, so every row written before
+    today, and one from a node that is not updated yet, still replays."""
+
+    def test_a_failure_opened_with_a_clip_remembers_it(self):
+        world = World()
+        row = world.red("MAIN-USA", 0, clip="Evening News 2026-11-16.mp4")
+        self.assertIsNone(staff.row_problem(row))
+        self.assertEqual(row["data"]["clip"], "Evening News 2026-11-16.mp4")
+        self.assertEqual(world.state["failures"][row["data"]["fid"]]["clips"], ["Evening News 2026-11-16.mp4"])
+
+    def test_a_row_with_no_clip_has_no_clip_key_and_is_exactly_the_old_shape(self):
+        row = World().red("MAIN-USA", 0)
+        self.assertNotIn("clip", row["data"])
+        self.assertEqual(set(row["data"]), {"fid", "studio", "cause", "display"})
+        self.assertIsNone(staff.row_problem(row))
+
+    def test_a_failure_from_before_the_clip_was_kept_replays_with_no_clips_never_a_made_up_one(self):
+        world = World()
+        row = world.red("MAIN-USA", 0)
+        self.assertEqual(world.state["failures"][row["data"]["fid"]]["clips"], [])
+
+    def test_later_alarms_add_their_own_clip_once_and_never_more_than_five(self):
+        world = World()
+        first = world.red("MAIN-USA", 0, clip="A.mp4")
+        for index, name in enumerate(["B.mp4", "A.mp4", "C.mp4", "D.mp4", "E.mp4", "F.mp4", "G.mp4"], start=1):
+            world.red("MAIN-USA", index * 0.5, clip=name)
+        clips = world.state["failures"][first["data"]["fid"]]["clips"]
+        self.assertEqual(clips, ["A.mp4", "B.mp4", "C.mp4", "D.mp4", "E.mp4"])            # no repeat, the first five kept, the rest not stored
+
+    def test_a_clip_that_is_not_one_clean_line_is_cleaned_cut_or_dropped(self):
+        world = World()
+        cleaned = world.red("SITE-A", 0, clip="Line one\nLine\ttwo\x00end")
+        self.assertEqual(cleaned["data"]["clip"], "Line one Line two end")
+        cut = world.red("SITE-B", 0, clip="x" * 300)
+        self.assertEqual(len(cut["data"]["clip"]), staff.MAX_CLIP_CHARS)
+        for nothing in ("", "   ", "\n\t", None, 12345):
+            row = World().red("MAIN-USA", 0, clip=nothing) if nothing is not None else World().red("MAIN-USA", 0)
+            self.assertNotIn("clip", row["data"], repr(nothing))
+            self.assertIsNone(staff.row_problem(row))
+
+    def test_a_row_from_outside_with_a_bad_clip_is_refused(self):
+        row = World().red("MAIN-USA", 0, clip="fine.mp4")
+        for bad in ("", "x" * (staff.MAX_CLIP_CHARS + 1), "two\nlines", 5, None):
+            broken = {**row, "data": {**row["data"], "clip": bad}}
+            self.assertIsNotNone(staff.row_problem(broken), repr(bad))
+        stray = {**row, "data": {**row["data"], "other": "x"}}
+        self.assertIsNotNone(staff.row_problem(stray))                                    # still exactly the known keys
+
+    def test_the_clip_rides_the_row_copy_between_nodes_in_any_order(self):
+        core, vps = World("CORE"), World("VPS")
+        row = core.red("MAIN-USA", 0, clip="Clip.mp4")
+        for rows in (core.rows, vps.rows):
+            self.assertIn(row, core.rows)
+        self.assertEqual(staff.replay(core.rows + [row, row])["failures"][row["data"]["fid"]]["clips"], ["Clip.mp4"])
+
+
+class IncidentReportTests(unittest.TestCase):
+    """The super user's incident reports (his request, 2026-11-16): read from the same rows, nothing new stored."""
+
+    def finished_world(self):
+        world = World()
+        world.on_shift("ada", "kemi", minutes=-30)
+        opened = world.red("MAIN-USA", 0, cause="Process Missing", display="MAIN - USA", clip="Evening News.mp4")
+        world.red("MAIN-USA", 2, cause="Off Air", display="MAIN - USA", clip="Ad break 3.mp4")
+        fid = opened["data"]["fid"]
+        world.rows.append(staff.auto_assign_row(world.state, fid, at(0.5), "CORE", world.nonce()))
+        world.do(person("ada"), "acknowledge", 1.5, fid=fid)
+        world.do(person("ada"), "done", 12, fid=fid, note="Restarted the player; the playlist was missing.")
+        return world, fid
+
+    def test_a_finished_failure_carries_everything_he_asked_to_see(self):
+        world, fid = self.finished_world()
+        report = staff.incident_reports(world.state, at(60))["reports"][0]
+        self.assertEqual((report["fid"], report["playout"], report["endpoint"], report["status"]), (fid, "MAIN - USA", "MAIN-USA", "done"))
+        self.assertEqual((report["cause"], report["latest_cause"], report["alarms"]), ("Process Missing", "Off Air", 2))
+        self.assertEqual(report["clips"], ["Evening News.mp4", "Ad break 3.mp4"])
+        self.assertEqual(report["assigned"], ["Ada", "Kemi"])
+        self.assertEqual([(item["display"], item["after_s"]) for item in report["on_it"]], [("Ada", 90.0)])
+        self.assertEqual((report["done"]["by"], report["done"]["note"], report["done"]["after_s"]), ("Ada", "Restarted the player; the playlist was missing.", 720.0))
+
+    def test_an_open_failure_has_no_done_block_and_counts_as_open(self):
+        world = World()
+        world.red("SITE-B", 0, display="SITE-B")
+        view = staff.incident_reports(world.state, at(10))
+        self.assertEqual((view["open"], view["done"], view["total"]), (1, 0, 1))
+        self.assertEqual((view["reports"][0]["status"], view["reports"][0]["done"]), ("open", None))
+
+    def test_a_failure_with_no_recorded_clip_has_an_empty_list_that_the_page_calls_not_recorded(self):
+        world = World()
+        world.red("SITE-B", 0, display="SITE-B")
+        self.assertEqual(staff.incident_reports(world.state, at(1))["reports"][0]["clips"], [])
+
+    def test_a_failure_finished_with_no_note_keeps_an_empty_note_and_nothing_is_invented(self):
+        world = World()
+        world.on_shift("ada", minutes=-5)
+        row = world.red("SITE-A", 0)
+        world.rows.append(staff.auto_assign_row(world.state, row["data"]["fid"], at(0.1), "CORE", world.nonce()))
+        world.do(person("ada"), "done", 3, fid=row["data"]["fid"], note="")
+        self.assertEqual(staff.incident_reports(world.state, at(5))["reports"][0]["done"]["note"], "")
+
+    def test_the_super_users_own_done_is_named_super(self):
+        world = World()
+        row = world.red("SITE-A", 0)
+        world.do(SUPER, "done", 4, fid=row["data"]["fid"], note="Checked on site")
+        self.assertEqual(staff.incident_reports(world.state, at(5))["reports"][0]["done"]["by"], "super")
+
+    def test_a_person_who_was_deleted_is_still_named_in_what_they_did(self):
+        world, fid = self.finished_world()
+        world.do(SUPER, "delete_person", 30, username="ada")
+        report = staff.incident_reports(world.state, at(60))["reports"][0]
+        self.assertEqual(report["done"]["by"], "Ada")
+        self.assertEqual(report["on_it"][0]["display"], "Ada")
+
+    def test_newest_first_and_the_window_cuts_older_ones(self):
+        world = World()
+        world.red("SITE-A", 0)
+        world.red("SITE-B", 60 * 24 * 20)
+        world.red("MAIN-USA", 60 * 24 * 40)
+        newest_first = [r["endpoint"] for r in staff.incident_reports(world.state, at(60 * 24 * 41), 365)["reports"]]
+        self.assertEqual(newest_first, ["MAIN-USA", "SITE-B", "SITE-A"])
+        within_thirty = staff.incident_reports(world.state, at(60 * 24 * 41), 30)
+        self.assertEqual([r["endpoint"] for r in within_thirty["reports"]], ["MAIN-USA", "SITE-B"])
+        self.assertEqual(within_thirty["total"], 2)
+
+    def test_the_days_are_kept_between_one_and_a_year_and_a_bad_value_means_the_default(self):
+        world = World()
+        world.red("SITE-A", 0)
+        for given, expected in ((0, 1), (-5, 1), (10_000, staff.REPORTS_DAYS_MAX), (7, 7)):
+            self.assertEqual(staff.incident_reports(world.state, at(1), given)["days"], expected)
+        for odd in ("7", None, 3.5, True):
+            self.assertEqual(staff.incident_reports(world.state, at(1), odd)["days"], staff.REPORTS_DAYS_DEFAULT, repr(odd))
+
+    def test_the_list_is_capped_with_a_count_of_the_rest(self):
+        world = World()
+        for index in range(staff.REPORTS_CAP + 5):
+            world.red("SITE-A", index * 20)                            # 20 minutes apart: each is its own failure
+        view = staff.incident_reports(world.state, at(staff.REPORTS_CAP * 20 + 200), 365)
+        self.assertEqual((view["shown"], view["more"], view["total"]), (staff.REPORTS_CAP, 5, staff.REPORTS_CAP + 5))
+
+    def test_a_press_dated_before_the_red_is_not_measured_never_zero_or_negative(self):
+        world = World()
+        world.on_shift("ada", minutes=-30)
+        row = world.red("SITE-A", 10)
+        world.rows.append(staff.make_row("failure_acknowledged", "", {"fid": row["data"]["fid"], "by": "ada"}, at(9), "VPS", world.nonce()))   # the other node's clock is a minute behind
+        self.assertIsNone(staff.incident_reports(world.state, at(20))["reports"][0]["on_it"][0]["after_s"])
+
+    def test_nothing_secret_is_in_a_report(self):
+        world, _ = self.finished_world()
+        text = json.dumps(staff.incident_reports(world.state, at(60)))
+        for needle in ("scrypt", "hash", "password", "ada\"", "kemi\""):                # no password hash, no username (display names only)
+            self.assertNotIn(needle, text)
+
+    def test_it_reads_the_rows_and_stores_nothing(self):
+        world, _ = self.finished_world()
+        before = json.dumps(world.rows, sort_keys=True)
+        staff.incident_reports(world.state, at(60))
+        self.assertEqual(json.dumps(world.rows, sort_keys=True), before)
+
+
+class ShiftChartDataTests(unittest.TestCase):
+    """His request (2026-11-16): a chart of who is having more failures on their shifts. The shift LOG says who was on shift between when; incident_reports uses it to say who was on shift
+    when each failure began and to count, per person, the failures that began during their shifts, with the hours on shift so the counts can be read fairly."""
+
+    def world_with_two(self):
+        world = World()
+        world.add("ada", "Ada O.", minutes=-600)
+        world.add("kemi", "Kemi", minutes=-600)
+        return world
+
+    def view(self, world, minutes, days=7):
+        return staff.incident_reports(world.state, at(minutes), days)
+
+    def test_the_log_records_each_shift_with_its_start_and_end(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -120)
+        world.do(person("ada"), "finish_shift", -60)
+        world.do(person("ada"), "start_shift", -30)
+        log = world.state["shift_log"]
+        self.assertEqual([(e["who"], e["end"] is not None) for e in log], [("ada", True), ("ada", False)])
+        self.assertEqual(log[0]["end"], at(-60).isoformat())
+
+    def test_a_failure_names_the_people_who_were_on_shift_when_it_began_and_nobody_after_they_finish(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.red("MAIN-USA", 0, display="MAIN - USA")
+        world.do(person("ada"), "finish_shift", 30)
+        world.red("SITE-A", 60, display="SITE-A")
+        reports = {r["playout"]: r for r in self.view(world, 120)["reports"]}
+        self.assertEqual(reports["MAIN - USA"]["on_shift"], ["Ada O."])
+        self.assertEqual(reports["SITE-A"]["on_shift"], [])                                  # nobody: a fact, not "not known"
+
+    def test_a_shift_covers_its_start_and_not_its_end_so_a_handover_names_one_person(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.do(person("ada"), "finish_shift", 10)
+        world.do(person("kemi"), "start_shift", 10)
+        world.red("MAIN-USA", 10, display="MAIN - USA")
+        self.assertEqual(self.view(world, 60)["reports"][0]["on_shift"], ["Kemi"])
+
+    def test_the_failures_are_counted_for_everyone_on_shift_and_sorted_by_count_then_name(self):
+        world = self.world_with_two()
+        world.add("zed", "Zed", minutes=-600)
+        world.do(person("ada"), "start_shift", -60)
+        world.do(person("kemi"), "start_shift", -60)
+        world.red("MAIN-USA", 0, display="MAIN - USA")
+        world.red("SITE-A", 5, display="SITE-A")
+        world.do(person("ada"), "finish_shift", 20)
+        world.red("SITE-B", 40, display="SITE-B")
+        world.do(person("zed"), "start_shift", 50)
+        counts = [(p["display"], p["failures"]) for p in self.view(world, 90)["by_person"]]
+        self.assertEqual(counts, [("Kemi", 3), ("Ada O.", 2), ("Zed", 0)])                    # two on together share a failure; sorted by count, then name
+
+    def test_hours_on_shift_are_clipped_to_the_window_and_an_open_shift_counts_to_now(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60 * 24 * 10)                                    # began 10 days ago, ended 3 days ago
+        world.do(person("ada"), "finish_shift", -60 * 24 * 3)
+        world.do(person("kemi"), "start_shift", -120)                                            # open: counts to now
+        people = {p["display"]: p for p in self.view(world, 0, days=7)["by_person"]}
+        self.assertEqual(people["Ada O."]["hours"], 96.0)                                         # only the 4 days inside the 7 day window
+        self.assertEqual(people["Kemi"]["hours"], 2.0)
+
+    def test_a_shift_nobody_ended_counts_only_to_the_48_hour_mark(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60 * 24 * 5)
+        people = {p["display"]: p for p in self.view(world, 0, days=30)["by_person"]}
+        self.assertEqual(people["Ada O."]["hours"], 48.0)
+
+    def test_the_rate_per_24_hours_is_failures_over_days_on_shift_and_none_under_an_hour(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60 * 12)
+        world.red("MAIN-USA", -60 * 6, display="MAIN - USA")
+        world.red("SITE-A", -60 * 3, display="SITE-A")
+        world.do(person("kemi"), "start_shift", -30)
+        people = {p["display"]: p for p in self.view(world, 0)["by_person"]}
+        self.assertEqual(people["Ada O."]["per_day"], 4.0)                                        # 2 failures in 12 hours is 4 per 24 hours
+        self.assertIsNone(people["Kemi"]["per_day"])                                             # 30 minutes on shift: no rate is made up
+
+    def test_responses_are_counted_per_person(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.do(person("kemi"), "start_shift", -60)
+        row = world.red("MAIN-USA", 0, display="MAIN - USA")
+        world.rows.append(staff.auto_assign_row(world.state, row["data"]["fid"], at(0.1), "CORE", world.nonce()))
+        world.do(person("ada"), "acknowledge", 1, fid=row["data"]["fid"])
+        world.do(person("ada"), "done", 5, fid=row["data"]["fid"], note="")
+        people = {p["display"]: p for p in self.view(world, 30)["by_person"]}
+        self.assertEqual((people["Ada O."]["on_it"], people["Ada O."]["done"], people["Kemi"]["on_it"], people["Kemi"]["done"]), (1, 1, 0, 0))
+
+    def test_the_super_users_own_done_belongs_to_no_person(self):
+        world = self.world_with_two()
+        row = world.red("MAIN-USA", 0, display="MAIN - USA")
+        world.do(SUPER, "done", 5, fid=row["data"]["fid"], note="")
+        self.assertTrue(all(p["done"] == 0 for p in self.view(world, 30)["by_person"]))
+
+    def test_a_person_who_is_switched_off_while_on_shift_ends_that_shift_at_that_moment(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -120)
+        world.do(SUPER, "disable_person", -60, username="ada")
+        world.red("MAIN-USA", 0, display="MAIN - USA")
+        report = self.view(world, 30)
+        self.assertEqual(report["reports"][0]["on_shift"], [])
+        self.assertEqual({p["display"]: p["hours"] for p in report["by_person"]}["Ada O."], 1.0)
+
+    def test_a_deleted_person_is_still_named_in_the_counts(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.red("MAIN-USA", 0, display="MAIN - USA")
+        world.do(SUPER, "delete_person", 20, username="ada")
+        self.assertEqual([p["display"] for p in self.view(world, 60)["by_person"]], ["Ada O."])
+
+    def test_rows_repeated_or_arriving_out_of_order_give_the_same_log(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.do(person("ada"), "finish_shift", -10)
+        once = staff.replay(world.rows)["shift_log"]
+        shuffled = list(world.rows)
+        random.Random(7).shuffle(shuffled)
+        self.assertEqual(staff.replay(shuffled + shuffled)["shift_log"], once)
+
+    def test_a_week_with_no_shifts_and_no_failures_has_no_people_and_nothing_breaks(self):
+        report = self.view(World(), 0)
+        self.assertEqual((report["by_person"], report["reports"], report["total"]), ([], [], 0))
+
+    def test_no_username_or_hash_reaches_the_chart_data(self):
+        world = self.world_with_two()
+        world.do(person("ada"), "start_shift", -60)
+        world.red("MAIN-USA", 0, display="MAIN - USA")
+        text = json.dumps(self.view(world, 30))
+        for needle in ("scrypt", '"ada"', '"kemi"'):
+            self.assertNotIn(needle, text)
+
+
+class AdminRoleTests(unittest.TestCase):
+    """The supervisor role (his request, 2026-11-16): the super user makes an active staff person an admin or takes it back. An admin may sign in to the control page from any device and
+    works the shift, the matrix, the encoders and the reports; they cannot add, reset, disable, delete, assign or change anyone's role. Everything here is the PURE rule; who may use which
+    door is proven in test_admin_wiring.py."""
+
+    def world(self):
+        world = World()
+        world.add("ada", "Ada")
+        world.add("kemi", "Kemi")
+        return world
+
+    def test_a_new_account_is_staff_and_not_an_admin(self):
+        world = self.world()
+        self.assertEqual(staff.role_of(world.state, "ada"), "staff")
+        self.assertFalse(staff.is_admin(world.state, "ada"))
+
+    def test_the_super_user_makes_a_person_an_admin_with_one_row(self):
+        world = self.world()
+        row = world.do(SUPER, "make_admin", 1, username="ada")
+        self.assertEqual((row["kind"], row["person"], row["data"]), ("person_role", "ada", {"role": "admin"}))
+        self.assertTrue(staff.is_admin(world.state, "ada"))
+        self.assertFalse(staff.is_admin(world.state, "kemi"))
+
+    def test_the_super_user_takes_the_role_back(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        row = world.do(SUPER, "make_staff", 2, username="ada")
+        self.assertEqual(row["data"], {"role": "staff"})
+        self.assertFalse(staff.is_admin(world.state, "ada"))
+        self.assertEqual(staff.role_of(world.state, "ada"), "staff")
+
+    def test_nobody_but_the_super_user_changes_a_role(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        for who in (person("kemi"), person("ada")):                     # a staff person, and an admin
+            for action in ("make_admin", "make_staff"):
+                with self.subTest(who=who.name, action=action):
+                    with self.assertRaises(staff.StaffError):
+                        world.do(who, action, 2, username="kemi")
+        self.assertFalse(staff.is_admin(world.state, "kemi"))
+        self.assertTrue(staff.is_admin(world.state, "ada"))
+
+    def test_an_admin_cannot_add_reset_disable_delete_or_assign(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.red("MAIN-USA", 2)
+        fid = next(iter(world.state["failures"]))
+        calls = (("add_person", {"username": "newbie", "display": "Newbie", "password_hash": HASH}), ("reset_password", {"username": "kemi", "password_hash": HASH2}),
+                 ("disable_person", {"username": "kemi"}), ("delete_person", {"username": "kemi"}), ("assign", {"fid": fid, "people": ["kemi"]}),
+                 ("unassign", {"fid": fid, "username": "kemi"}), ("make_admin", {"username": "kemi"}), ("make_staff", {"username": "ada"}))
+        for action, args in calls:
+            with self.subTest(action=action):
+                with self.assertRaises(staff.StaffError):
+                    world.do(person("ada"), action, 3, **args)
+        self.assertEqual(sorted(world.state["people"]), ["ada", "kemi"])
+
+    def test_an_admin_works_their_own_shift_like_any_staff_person(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.do(person("ada"), "start_shift", 2)
+        self.assertIn("ada", world.state["shifts"])
+        with self.assertRaises(staff.StaffError):                         # not somebody else's shift
+            world.do(person("ada"), "start_shift", 3, username="kemi")
+        world.do(person("kemi"), "start_shift", 3)
+        with self.assertRaises(staff.StaffError):
+            world.do(person("ada"), "finish_shift", 4, username="kemi")
+        world.do(person("ada"), "finish_shift", 5)
+        self.assertNotIn("ada", world.state["shifts"])
+
+    def test_a_role_changes_only_when_it_would_change(self):
+        world = self.world()
+        with self.assertRaises(staff.StaffError):
+            world.do(SUPER, "make_staff", 1, username="ada")              # already staff
+        world.do(SUPER, "make_admin", 2, username="ada")
+        with self.assertRaises(staff.StaffError):
+            world.do(SUPER, "make_admin", 3, username="ada")              # already an admin
+
+    def test_only_an_active_person_can_be_given_a_role(self):
+        world = self.world()
+        world.do(SUPER, "disable_person", 1, username="kemi")
+        for name in ("kemi", "ghost", "", None, 7):
+            with self.subTest(name=name):
+                with self.assertRaises(staff.StaffError):
+                    world.do(SUPER, "make_admin", 2, username=name)
+
+    def test_a_disabled_or_missing_person_is_never_an_admin(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.do(SUPER, "disable_person", 2, username="ada")
+        self.assertFalse(staff.is_admin(world.state, "ada"))
+        self.assertIsNone(staff.role_of(world.state, "ada"))
+        for name in ("ghost", "", None, 7, ["ada"]):
+            self.assertFalse(staff.is_admin(world.state, name), repr(name))
+
+    def test_a_deleted_admin_loses_the_role_and_a_new_account_of_that_name_starts_as_staff(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.do(SUPER, "delete_person", 2, username="ada")
+        self.assertFalse(staff.is_admin(world.state, "ada"))
+        world.add("ada", "Ada Again", minutes=3)
+        self.assertEqual(staff.role_of(world.state, "ada"), "staff")      # the old role row belongs to the old account
+        self.assertFalse(staff.is_admin(world.state, "ada"))
+
+    def test_a_role_row_that_arrives_late_still_lands_and_order_does_not_matter(self):
+        import random
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.do(SUPER, "make_staff", 2, username="ada")
+        world.do(SUPER, "make_admin", 3, username="ada")
+        once = staff.replay(world.rows)["people"]["ada"]["role"]
+        for seed in range(5):
+            shuffled = list(world.rows) * 2
+            random.Random(seed).shuffle(shuffled)
+            self.assertEqual(staff.replay(shuffled)["people"]["ada"]["role"], once)
+        self.assertEqual(once, "admin")
+
+    def test_the_role_row_has_exactly_one_shape(self):
+        world = self.world()
+        row = world.do(SUPER, "make_admin", 1, username="ada")
+        self.assertIsNone(staff.row_problem(row))
+        self.assertIn("person_role", staff.KINDS)
+        bad = [{**row, "data": {"role": "super"}}, {**row, "data": {"role": "root"}}, {**row, "data": {"role": ["admin"]}}, {**row, "data": {}},
+               {**row, "data": {"role": "admin", "extra": 1}}, {**row, "person": ""}, {**row, "person": "Not A Name"}, {**row, "kind": "person_roles"}]
+        for case in bad:
+            with self.subTest(case=case["data"], person=case["person"], kind=case["kind"]):
+                self.assertIsNotNone(staff.row_problem(case))
+
+    def test_the_panel_list_names_each_persons_role_and_never_a_hash(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        listing = {p["username"]: p for p in staff.panel_view(world.state, at(5))["people"]}
+        self.assertEqual((listing["ada"]["role"], listing["kemi"]["role"]), ("admin", "staff"))
+        self.assertNotIn("scrypt", json.dumps(staff.panel_view(world.state, at(5))))
+
+    def test_the_admin_view_is_what_a_staff_person_sees_plus_the_role_and_nothing_to_manage(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        world.do(person("kemi"), "start_shift", 2)
+        world.red("MAIN-USA", 3, display="MAIN - USA")
+        view = staff.admin_view(world.state, "ada", at(10))
+        self.assertEqual(view["role"], "admin")
+        self.assertEqual((view["me"]["username"], view["me"]["display"], view["me"]["on_shift"]), ("ada", "Ada", False))
+        self.assertEqual([item["display"] for item in view["roster"]], ["Kemi"])
+        self.assertEqual(len(view["failures"]), 1)
+        for key in ("people", "slots"):
+            self.assertNotIn(key, view)
+        text = json.dumps(view)
+        for needle in ("scrypt", '"kemi"', "password_hash"):
+            self.assertNotIn(needle, text)
+
+    def test_the_admin_view_of_someone_who_is_not_an_admin_is_refused(self):
+        world = self.world()
+        for name in ("ada", "ghost", None):
+            with self.subTest(name=name):
+                with self.assertRaises(staff.StaffError):
+                    staff.admin_view(world.state, name, at(5))
+
+    def test_a_session_outlives_a_demotion_but_the_role_does_not(self):
+        world = self.world()
+        world.do(SUPER, "make_admin", 1, username="ada")
+        tag = world.state["people"]["ada"]["tag"]
+        token = staff.issue_session("k" * 32, "ada", tag, at(2))
+        world.do(SUPER, "make_staff", 3, username="ada")
+        self.assertEqual(staff.verify_session("k" * 32, token, at(4), world.state), "ada")      # still a valid staff session ...
+        self.assertFalse(staff.is_admin(world.state, "ada"))                                       # ... but no longer an admin one
+
+    def test_a_deleted_or_disabled_persons_session_is_dead_at_once(self):
+        for ending in ("delete_person", "disable_person"):
+            with self.subTest(ending=ending):
+                world = self.world()
+                world.do(SUPER, "make_admin", 1, username="ada")
+                token = staff.issue_session("k" * 32, "ada", world.state["people"]["ada"]["tag"], at(2))
+                self.assertEqual(staff.verify_session("k" * 32, token, at(3), world.state), "ada")
+                world.do(SUPER, ending, 4, username="ada")
+                self.assertIsNone(staff.verify_session("k" * 32, token, at(5), world.state))
 
 
 if __name__ == "__main__":

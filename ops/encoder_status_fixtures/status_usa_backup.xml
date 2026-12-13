@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<version>3.1</version>
+<runtime>0000-00-00 09:34:44</runtime>
+<systime>2018-03-23 07:57:06</systime>
+<buildtime>May 29 2021 17:52:12</buildtime>
+<cpuinfo>Hi3516AV100 SDIx1</cpuinfo>
+<cpuusage>42</cpuusage>
+<memoryfree>235308</memoryfree>
+<memorytotal>254268</memorytotal>
+<net_status>1</net_status>
+<net_packet_sent>208</net_packet_sent>
+<net_packet_dropped>0</net_packet_dropped>
+<lan_dhcp>
+<enable>0</enable>
+</lan_dhcp>
+<aisamplerate>48000</aisamplerate>
+<aitick>1616142</aitick>
+<audio_ok>1</audio_ok>
+<g4>
+<dev_exist>0</dev_exist>
+</g4>
+<wifi>
+<dev_exist>0</dev_exist>
+</wifi>
+<vi id='0'>
+<framerate>60</framerate>
+<int_cnt>1034505</int_cnt>
+<lost_int>1</lost_int>
+<width>1920</width>
+<height>1080</height>
+<interlaced>1</interlaced>
+<video_ok>1</video_ok>
+<venc id='0'>
+<left_pics>1</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>4000</bitrate>
+<ts_url0>http://192.168.7.169/0.ts</ts_url0>
+</venc>
+<venc id='1'>
+<left_pics>1</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>5000</bitrate>
+<rtmp_publish_url>rtmp://stream.livepush.io/live/KEY-MASKED</rtmp_publish_url>
+<rtmp_status>0</rtmp_status>
+</venc>
+<venc id='2'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>800</bitrate>
+</venc>
+<venc id='3'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<codec>96</codec>
+<width>1280</width>
+<height>720</height>
+<framerate>30</framerate>
+<bitrate>3300</bitrate>
+</venc>
+</vi>
+<user>
+<ts0>0</ts0>
+<flv0>0</flv0>
+<pri0>0</pri0>
+<web>6</web>
+<rtsp>0</rtsp>
+</user>
+</status>

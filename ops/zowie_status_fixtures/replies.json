@@ -1,0 +1,839 @@
+{
+ "audio_all": {
+  "all": {
+   "adec_chnid": 0,
+   "aenc_chnid": [
+    0,
+    1
+   ],
+   "aenc_chnnum": 1,
+   "ai_chnid": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ai_devid": 0,
+   "ai_type": {
+    "ai_type_list": [
+     "LINE IN",
+     "Internal MIC",
+     "HDMI IN",
+     "USB IN"
+    ],
+    "selected_id": 0
+   },
+   "ao_chnid": [
+    0,
+    0
+   ],
+   "ao_devid": [
+    0,
+    1
+   ],
+   "ao_devnum": 2,
+   "ao_devtype": [
+    1,
+    0
+   ],
+   "ao_volume": 66,
+   "bit_width": 16,
+   "bitrate": {
+    "bitrate_list": [
+     32000,
+     48000,
+     64000,
+     96000,
+     128000,
+     192000,
+     256000
+    ],
+    "selected_id": 4
+   },
+   "calcvolumedb": 1,
+   "channel": 2,
+   "codec": {
+    "codec_list": [
+     "AAC",
+     "MP3",
+     "G.711A"
+    ],
+    "selected_id": 0
+   },
+   "sample_rate": {
+    "sample_rate_list": [
+     8000,
+     16000,
+     32000,
+     44100,
+     48000
+    ],
+    "selected_id": 4
+   },
+   "stream_id": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "switch": 1,
+   "volume": 50
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "dashboard": {
+  "data": {
+   "cpu_payload": 5.012531280517578,
+   "cpu_temp": 44.5,
+   "device_strat_time": "2026-12-03 21:39:47",
+   "memory_info": {
+    "buffers": "00000",
+    "cached": "0",
+    "free": "581562",
+    "shared": "126",
+    "total": "1042882",
+    "used": "461320"
+   },
+   "network_info": {
+    "eth0": {
+     "rx_mbps": 2.29,
+     "tx_mbps": 3.43
+    },
+    "wlan0": {
+     "rx_mbps": 0.0,
+     "tx_mbps": 0.0
+    },
+    "wlan1": {
+     "rx_mbps": 0.0,
+     "tx_mbps": 0.0
+    }
+   },
+   "persistent_time": "114:20:31"
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "dc_out": {
+  "data": {
+   "switch": 0
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "fan": {
+  "data": {
+   "mode": 0
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "hdmi_in": {
+  "data": {
+   "audio_signal": 48000,
+   "desc": "1080p60",
+   "fix": 0,
+   "framerate": 60.0,
+   "gsv2001": {
+    "edid_mode": 0,
+    "fps": 0,
+    "hdcp_enabled": 0,
+    "height": 1080,
+    "input_exist": 0,
+    "vic": 0,
+    "width": 1920
+   },
+   "hdmi_signal": 1,
+   "height": 1080,
+   "sdimode": 0,
+   "width": 1920
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "hdmi_out": {
+  "data": {
+   "audio_switch": 1,
+   "auto_follow": 0,
+   "bufnum": 2,
+   "disp_dev": {
+    "disp_dev_list": [
+     "LCD",
+     "HDMI",
+     "SDI"
+    ],
+    "selected_id": 1
+   },
+   "format": "1080p60",
+   "loop_out_switch": 0,
+   "sdimode": 1,
+   "switch": 1,
+   "vo_chnid": 0
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "hw_version": {
+  "data": {
+   "functions": {
+    "audio_input_source_list": [
+     0,
+     2,
+     3,
+     1
+    ],
+    "fan_type_14k_switch": true,
+    "hdcp_func_switch": false,
+    "lcd_bright_switch": true,
+    "led_rgb_panel_switch": false,
+    "remote_switch": false,
+    "sdi_mode_switch": true,
+    "usb_otg_switch": true
+   },
+   "hardware_version": "10.1.15.22",
+   "product_id": 9
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "lan": {
+  "data": {
+   "dns1": "198.51.100.3",
+   "dns2": "198.51.100.4",
+   "gateway": "198.51.100.2",
+   "ip": "198.51.100.1",
+   "ip_dhcp_switch": 0,
+   "led_show": 1,
+   "led_switch": 1,
+   "name": "eth0",
+   "net_card_exist": 1,
+   "p2p_switch": 0,
+   "subnetmask": "255.255.255.0"
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "log_flag": {
+  "data": {
+   "save_flag": 1
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "nas": {
+  "data": [],
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "ndi": {
+  "data": {
+   "activate": 1,
+   "discovery": "",
+   "discovery_enable": 0,
+   "groups": "Public",
+   "ips": "",
+   "mode_id": 1,
+   "multicast": {
+    "enable": 0,
+    "netmask": "255.255.0.0",
+    "netprefix": "239.255.0.0",
+    "ttl": 1
+   },
+   "switch": 0
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "ndi_found": {
+  "data": [
+   {
+    "audio_format": "",
+    "bandwidth": 0,
+    "framerate": 0,
+    "height": 0,
+    "index": 0,
+    "ip_addr": "198.51.100.1:5961",
+    "name": "STATION-MULTI (ZowieBox-SDI-00000)",
+    "streamplay_status": 0,
+    "url": "198.51.100.1:5961",
+    "video_format": "",
+    "width": 0
+   }
+  ],
+  "rsp": "succeed!!!",
+  "status": "00000"
+ },
+ "play": {
+  "data": [
+   {
+    "audio_format": "",
+    "bandwidth": 0,
+    "framerate": 0.0,
+    "height": 0,
+    "index": 0,
+    "name": "test",
+    "streamplay_status": 0,
+    "streamtype": 1,
+    "switch": 0,
+    "url": "udp://@224.1.1.1:5005",
+    "video_format": "",
+    "width": 0
+   }
+  ],
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "ports": {
+  "data": {
+   "hls": 8081,
+   "http": 80,
+   "https": 443,
+   "ndi": 5961,
+   "onvif": 2000,
+   "onvif_switch": 1,
+   "rtmp": 1935,
+   "rtp": 1234,
+   "rtsp": 554,
+   "soap": 1936,
+   "visca_tcp": 5230,
+   "visca_udp": 1259,
+   "websocket": 18888,
+   "websockets": 18443
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "power": {
+  "data": {
+   "acin_available": 1,
+   "axp233_overheate_flag": 0,
+   "battery_ratio": 0,
+   "disable_charge_mode": 0,
+   "vbat_direction": 1
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "ptz_client": {
+  "data": {
+   "preset_speed": {
+    "pan_speed": 10,
+    "tilt_speed": 10,
+    "zoom_speed": 10
+   },
+   "protocol": 1,
+   "protocol_list": [
+    {
+     "index": 0,
+     "lable": "NONE"
+    },
+    {
+     "addr": 1,
+     "addr_fix": 0,
+     "index": 1,
+     "ip": "198.51.100.6",
+     "lable": "VISCA over IP",
+     "port": 1259,
+     "type": 0
+    },
+    {
+     "index": 2,
+     "ip": "198.51.100.7",
+     "lable": "ONVIF",
+     "onvif_port": 1259,
+     "soap_port": 1259
+    },
+    {
+     "addr": 1,
+     "addr_fix": 0,
+     "baudrate_id": 2,
+     "index": 3,
+     "lable": "VISCA(USB Serial)"
+    },
+    {
+     "addr": 1,
+     "baudrate_id": 2,
+     "index": 4,
+     "lable": "PELOCO D"
+    },
+    {
+     "addr": 0,
+     "baudrate_id": 2,
+     "index": 5,
+     "lable": "PELOCO P"
+    },
+    {
+     "addr": 1,
+     "addr_fix": 0,
+     "baudrate_id": 2,
+     "index": 6,
+     "lable": "VISCA(Internal Serial)"
+    },
+    {
+     "index": 7,
+     "lable": "NDI"
+    }
+   ],
+   "speed_info": {
+    "focus_speed": 10,
+    "mode": 0,
+    "mode_list": [
+     "auto",
+     "m"
+    ],
+    "pan_speed": 10,
+    "tilt_speed": 10,
+    "zoom_speed": 10
+   }
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "push": {
+  "publish_status": [],
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "rtmp_srv": {
+  "data": [
+   {
+    "audio_format": "",
+    "bandwidth": 0,
+    "framerate": 0.0,
+    "height": 0,
+    "index": 0,
+    "name": "rtmp server",
+    "path": "/live/rtmp",
+    "play_url": "rtmp://198.51.100.1:00000/live/rtmp",
+    "port": 19351,
+    "protocol": "rtmp",
+    "streamplay_status": 0,
+    "streamtype": 2,
+    "switch": 0,
+    "url": "rtmp://198.51.100.1:00000/live/rtmp",
+    "video_format": "",
+    "width": 0
+   }
+  ],
+  "rsp": "succeed!!!",
+  "status": "00000"
+ },
+ "run_status": {
+  "data": {
+   "run_status": 1
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "srt": {
+  "data": {
+   "audio_format": "",
+   "bandwidth": 1975,
+   "framerate": 30.0,
+   "height": 1080,
+   "hostname": "198.51.100.5",
+   "letency_ms": 500,
+   "name": "srt server",
+   "play_switch": 1,
+   "play_url": "",
+   "port": 10002,
+   "server_switch": 1,
+   "srt_type": 0,
+   "streamplay_status": 5,
+   "url": "srt://198.51.100.5:00000?streamid=",
+   "video_format": "H265",
+   "width": 1920
+  },
+  "rsp": "succeed!!!",
+  "status": "00000"
+ },
+ "sys_attr": {
+  "data": {
+   "app_version": "2.0.0.57",
+   "device_name": "Station-Multi",
+   "firmware_version": "2.0.0.57",
+   "first_use_flag": 0,
+   "hardware_version": "10.1.15.22",
+   "isp_version": "1.0.2",
+   "language_id": 1,
+   "manufacturer": "Zowietek",
+   "mcu_version": "1.0.1.2",
+   "model": "ZowieBox-SDI",
+   "ndi_activate": 1,
+   "ndi_switch": 0,
+   "ndi_version": "5.5.4",
+   "ui_first_use_flag": 0,
+   "web_version": "1.1.13"
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "video_all": {
+  "all": {
+   "crop_type": {
+    "cope_type_list": [
+     "default",
+     "1/3",
+     "1/2.7",
+     "1/2.5",
+     "1/2.3",
+     "1/2",
+     "1/1.8",
+     "1/1.7"
+    ],
+    "selected_id": 0
+   },
+   "cvbs_hdmi": {
+    "cvbs_aspect_ratio": 0,
+    "cvbs_resolution": "1080",
+    "input_source": 0
+   },
+   "digital_zoom": 100,
+   "digital_zoom_enable": 0,
+   "digital_zoom_max": 1200,
+   "gsv2001": {
+    "edid_mode": 0,
+    "edid_mode_list": [
+     "Auto",
+     "4K30",
+     "4K25"
+    ]
+   },
+   "output_list": [
+    "2160p30",
+    "2160p25",
+    "2160p24",
+    "1440p60",
+    "1440p50",
+    "1440p30",
+    "1440p25",
+    "1440p24",
+    "1080p60",
+    "1080p50",
+    "1080p30",
+    "1080i60",
+    "1080p25",
+    "1080p24",
+    "1080i50",
+    "720p60",
+    "720p50"
+   ],
+   "resolution_list": [
+    {
+     "desc": "3840*2160",
+     "height": 2160,
+     "width": 3840
+    },
+    {
+     "desc": "2560*1440",
+     "height": 1440,
+     "width": 2560
+    },
+    {
+     "desc": "1920*1080",
+     "height": 1080,
+     "width": 1920
+    },
+    {
+     "desc": "1280*720",
+     "height": 720,
+     "width": 1280
+    },
+    {
+     "desc": "1080*1920",
+     "height": 1920,
+     "width": 1080
+    },
+    {
+     "desc": "720*1280",
+     "height": 1280,
+     "width": 720
+    },
+    {
+     "desc": "640*360",
+     "height": 360,
+     "width": 640
+    },
+    {
+     "desc": "320*180",
+     "height": 180,
+     "width": 320
+    }
+   ],
+   "vdec": [
+    {
+     "vdec_chnid": 0
+    }
+   ],
+   "venc": [
+    {
+     "MaxQP": 45,
+     "MinQP": 20,
+     "QPlevel": 10,
+     "Qfactor": 30,
+     "bitrate": 12000000,
+     "codec": {
+      "codec_list": [
+       "H.264",
+       "H.265",
+       "MJPEG"
+      ],
+      "selected_id": 1
+     },
+     "desc": "main",
+     "followVI": 0,
+     "framerate": 30.0,
+     "gop": 60,
+     "height": 1080,
+     "mode": 1,
+     "ndi_bitrate_pre": 100,
+     "profile": {
+      "profile_list": [
+       "BP",
+       "MP",
+       "HP"
+      ],
+      "selected_id": 1
+     },
+     "ratecontrol": {
+      "mode_list": [
+       "CBR",
+       "VBR"
+      ],
+      "selected_id": 0
+     },
+     "rotate": {
+      "rotate_list": [
+       "0",
+       "90",
+       "180",
+       "270"
+      ],
+      "selected_id": 0
+     },
+     "stream_id": 0,
+     "venc_chnid": 0,
+     "width": 1920
+    },
+    {
+     "MaxQP": 45,
+     "MinQP": 20,
+     "QPlevel": 10,
+     "Qfactor": 50,
+     "bitrate": 1000000,
+     "codec": {
+      "codec_list": [
+       "H.264",
+       "H.265",
+       "MJPEG"
+      ],
+      "selected_id": 0
+     },
+     "desc": "sub",
+     "followVI": 0,
+     "framerate": 60,
+     "gop": 60,
+     "height": 720,
+     "ndi_bitrate_pre": 100,
+     "profile": {
+      "profile_list": [
+       "BP",
+       "MP",
+       "HP"
+      ],
+      "selected_id": 1
+     },
+     "ratecontrol": {
+      "mode_list": [
+       "CBR",
+       "VBR"
+      ],
+      "selected_id": 0
+     },
+     "rotate": {
+      "rotate_list": [
+       "0",
+       "90",
+       "180",
+       "270"
+      ],
+      "selected_id": 0
+     },
+     "stream_id": 1,
+     "venc_chnid": 1,
+     "width": 1280
+    },
+    {
+     "MaxQP": 45,
+     "MinQP": 20,
+     "QPlevel": 10,
+     "Qfactor": 30,
+     "bitrate": 18000000,
+     "codec": {
+      "codec_list": [
+       "H.264",
+       "H.265",
+       "MJPEG"
+      ],
+      "selected_id": 2
+     },
+     "desc": "snapshot",
+     "followVI": 0,
+     "framerate": 60,
+     "gop": 60,
+     "height": 1080,
+     "ndi_bitrate_pre": 100,
+     "profile": {
+      "profile_list": [
+       "BP",
+       "MP",
+       "HP"
+      ],
+      "selected_id": 1
+     },
+     "ratecontrol": {
+      "mode_list": [
+       "CBR",
+       "VBR"
+      ],
+      "selected_id": 0
+     },
+     "rotate": {
+      "rotate_list": [
+       "0",
+       "90",
+       "180",
+       "270"
+      ],
+      "selected_id": 0
+     },
+     "stream_id": 2,
+     "venc_chnid": 2,
+     "width": 1920
+    }
+   ],
+   "venc_timestamp_mode": {
+    "selected_id": 0,
+    "venc_timestamp_mode_list": [
+     "sdk_time_mode",
+     "system_time_mode"
+    ]
+   },
+   "vi": [
+    {
+     "bufnum": 10,
+     "desc": "main + display + snapshot",
+     "f_framerate": 60.0,
+     "flip_id": 0,
+     "framerate": 60,
+     "height": 1080,
+     "stream_id": 0,
+     "transform": 0,
+     "vi_chnid": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "vi_devid": 0,
+     "width": 1920
+    },
+    {
+     "bufnum": 10,
+     "desc": "sub + autofocus",
+     "f_framerate": 60.0,
+     "flip_id": 0,
+     "framerate": 60,
+     "height": 720,
+     "stream_id": 1,
+     "transform": 0,
+     "vi_chnid": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "vi_devid": 1,
+     "width": 1280
+    }
+   ],
+   "vo": [
+    {
+     "audio_switch": 1,
+     "auto_follow": 0,
+     "bufnum": 2,
+     "disp_dev": {
+      "disp_dev_list": [
+       "LCD",
+       "HDMI",
+       "SDI"
+      ],
+      "selected_id": 1
+     },
+     "format": "1080p60",
+     "loop_out_switch": 0,
+     "sdimode": 1,
+     "switch": 1,
+     "vo_chnid": 0
+    }
+   ]
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "webview": {
+  "rsp": "succeed",
+  "status": "00000",
+  "webview": {
+   "ping_pong_enable": 1,
+   "port": 18888,
+   "sport": 18443,
+   "stream": [
+    {
+     "aenctype": 0,
+     "framerate": 60,
+     "height": 1080,
+     "name": "Main",
+     "sample_rate": 48000,
+     "stream_id": 0,
+     "venctype": 0,
+     "width": 1920
+    },
+    {
+     "aenctype": 0,
+     "framerate": 60,
+     "height": 720,
+     "name": "Secondary",
+     "sample_rate": 48000,
+     "stream_id": 1,
+     "venctype": 0,
+     "width": 1280
+    }
+   ],
+   "switch": 1
+  }
+ },
+ "wifi": {
+  "data": {
+   "configured_ssid": "",
+   "dns1": "",
+   "dns2": "",
+   "gateway": "",
+   "ip": "0.0.0.0",
+   "lan_exists": 1,
+   "signalLevel": 0,
+   "signal_level": 0,
+   "subnetmask": "",
+   "supports_open_wifi": true,
+   "switch": 0,
+   "wpa_state": ""
+  },
+  "rsp": "succeed",
+  "status": "00000"
+ },
+ "workmode": {
+  "rsp": "succeed",
+  "status": "00000",
+  "workmode_id": 1
+ }
+}

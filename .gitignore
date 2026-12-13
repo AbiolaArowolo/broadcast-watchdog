@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 *.log
 logs/
+# MAIN's recorded PlayLog and EventLog used as test fixtures live in folders called Logs: they are the test data, keep them
+!edge/tests/fixtures/**/Logs/
 .pytest_cache/
 *.db
 *.db-wal

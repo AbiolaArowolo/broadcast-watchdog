@@ -1,5 +1,5 @@
 # File:         matrix.py
-# Purpose:      Talks to the AVMATRIX MSS0811 8x8 SDI matrix switcher by UDP and switches it between the owner's three presets (MAIN PC, BACKUP PC, BRIGHTSIGN). It builds and reads
+# Purpose:      Talks to the AVMATRIX MSS0811 8x8 SDI matrix switcher by UDP and switches it between the owner's three presets (MAIN SERVER, BACKUP SERVER, BRIGHTSIGN). It builds and reads
 #               the manufacturer's packets, decides which preset is active from a READING (never from what was last asked), runs one switch at a time (send only the outputs that
 #               are wrong, read back, resend, roll back, report), and keeps the small log table. The rules are in the unpublished design notes.
 # Inputs:       A link to the matrix (UdpLink on Core, a fake in the tests) with two methods: send(datagram) and read_status() -> eight numbers; a clock and a sleep function that
@@ -36,8 +36,25 @@ _READ_STATUS = 0x53
 _DEVICE_TYPE = 0x82            # "matrix switcher" in the manufacturer's guide
 _MIN_REPLY = 29                # header 16, command, status, eight outputs, checksum 2, end 1
 
-# The owner's names for the inputs (2026-11-09). Inputs 4, 6 and 8 carry nothing he named and are shown by their number.
-INPUT_NAMES = {1: "BrightSign Player", 2: "Main Server USA", 3: "Main Server Caribbean", 5: "Backup Server Caribbean", 7: "Backup Server USA"}
+# The owner's names for the inputs (2026-11-09; the BrightSign's model, LS425, added 2026-11-16). Inputs 6 and 8 carry nothing he named and are shown as BLANK.
+# 2026-12-08: input 4 is the SDI OUT of the new ZowieBox-SDI encoder/decoder (192.168.7.165, device name "Station-Multi"); its SDI IN is fed by output 8 (below).
+ZOWIEBOX_NAME = "ZowieBox-SDI Encoder/Decoder"
+INPUT_NAMES = {1: "BrightSign LS425 Player", 2: "Main Server USA", 3: "Main Server Caribbean", 4: ZOWIEBOX_NAME, 5: "Backup Server Caribbean", 7: "Backup Server USA"}
+# What each OUTPUT feeds, as the owner wrote it on 2026-11-16: (destination, address, what the stream is for). An empty last part means he named no stream for that output; the page
+# shows it as a dash, never invents one. These are the LAN addresses of the encoders: they leave this file only inside the matrix view that the super user and an office PC may read.
+# 2026-11-24: the 4-in-1 (192.168.7.166) is now the "Site C + Roku Encoder" (its input 3, output 3, carries the USA stream to Roku as well as Site C's two), and the former Roku encoder
+# (192.168.7.168, output 5) is now the "Roku Backup Encoder". Output 7 (192.168.7.169) keeps its name; he asked for the cable swap he tried that day to be ignored.
+OUTPUT_ASSIGNMENTS = {
+    1: ("Site C + Roku Encoder", "192.168.7.166", "USA Stream to Zixi to Site C (udp://@224.1.1.1:5005)"),
+    2: ("Site C + Roku Encoder", "192.168.7.166", "USA Stream to Zixi to Site C (udp://@224.1.1.1:5004)"),
+    3: ("Site C + Roku Encoder", "192.168.7.166", "USA Stream to Roku"),
+    4: ("Site C + Roku Encoder", "192.168.7.166", ""),
+    5: ("Roku Backup Encoder", "192.168.7.168", "USA Stream to Castr (ROKU)"),
+    6: ("Encoder Site A", "192.168.7.167", "Caribbean Stream to Castr (ROKU)"),
+    7: ("Encoder USA Backup", "192.168.7.169", ""),
+    8: (ZOWIEBOX_NAME, "192.168.7.165", ""),    # 2026-12-08: the ZowieBox-SDI's SDI input (was "Spare port"); he named no stream for it yet
+}
+BLANK_NAME = "BLANK"           # an input nobody named carries nothing the owner uses: the panel says so in this one word (his table of 2026-11-16 lists 6 as BLANK; 8 was not listed and is the same)
 
 
 class MatrixError(Exception):
@@ -120,12 +137,17 @@ class Preset:
         return {output: source for source, outs in self.routes for output in outs}
 
 
-# The owner's three presets, exactly as he wrote them (2026-11-09: "follow this route ... STRICTLY"; BrightSign "12345" on 2026-11-09, changed by him to outputs 1 to 6 on 2026-11-10). MAIN and BACKUP set only outputs 1, 2, 5 and 6, so after an
-# emergency outputs 3 and 4 stay on BrightSign until they are changed by hand: that is his order, not an oversight. A preset with no routes cannot be pressed (the guard stays).
+# The owner's three presets, as he gave them on 2026-11-24 ("MAIN now when pressed should be [2, 2, 2, 1, 2, 3, 2, 1]; Backup [7, 7, 7, 1, 7, 5, 7, 1]; bright sign (1,1,1,1,1,1,1,1)").
+# Each list is the input for outputs 1 to 8, so every preset is now a WHOLE routing: it owns all eight outputs. The 4-in-1 encoder (outputs 1 to 4) became the "Site C + Roku" encoder:
+# its third input (output 3) now follows the USA feed (MAIN input 2, BACKUP input 7), outputs 4 and 8 sit on BrightSign, and output 7 follows the USA feed as well. Before this,
+# MAIN and BACKUP set only outputs 1, 2, 5 and 6 (his order of 2026-11-09) and left 3 and 4 on BrightSign after an emergency; that rule is replaced.
+# 2026-12-08 (his words: "main usa to go to output 8 when main is selected on the hub and when backup is selected ... usa should go to output 8"): output 8 now feeds the
+# ZowieBox-SDI and follows the USA feed like output 7, so MAIN is [2, 2, 2, 1, 2, 3, 2, 2] and BACKUP [7, 7, 7, 1, 7, 5, 7, 7]; only output 4 stays on BrightSign. The datagram order is the USA feed
+# first, then the Caribbean feed, then the BrightSign leftovers, and only the outputs that are wrong are ever sent. A preset with no routes cannot be pressed (the guard stays).
 PRESETS = {
-    "main": Preset("main", "MAIN PC", "NORMAL OPERATION", ((2, (1, 2, 5)), (3, (6,)))),
-    "backup": Preset("backup", "BACKUP PC", "BACKUP OPERATION", ((7, (1, 2, 5)), (5, (6,)))),
-    "brightsign": Preset("brightsign", "BRIGHTSIGN PLAYER", "EMERGENCY OPERATION", ((1, (1, 2, 3, 4, 5, 6)),), needs_confirm=True),
+    "main": Preset("main", "MAIN SERVER", "NORMAL OPERATION", ((2, (1, 2, 3, 5, 7, 8)), (3, (6,)), (1, (4,)))),
+    "backup": Preset("backup", "BACKUP SERVER", "BACKUP OPERATION", ((7, (1, 2, 3, 5, 7, 8)), (5, (6,)), (1, (4,)))),
+    "brightsign": Preset("brightsign", "BRIGHTSIGN PLAYER", "EMERGENCY OPERATION", ((1, (1, 2, 3, 4, 5, 6, 7, 8)),), needs_confirm=True),
 }
 PRESET_ORDER = ("main", "backup", "brightsign")
 
@@ -166,7 +188,27 @@ def output_rows(routing) -> list:
     rows = []
     for output, source in enumerate(routing, start=1):
         known = isinstance(source, int) and 1 <= source <= INPUTS
-        rows.append({"output": output, "input": source if known else None, "input_name": (INPUT_NAMES.get(source) or f"Input {source}") if known else "unknown"})
+        rows.append({"output": output, "input": source if known else None, "input_name": (INPUT_NAMES.get(source) or BLANK_NAME) if known else "unknown"})
+    return rows
+
+
+def output_assignments() -> list:
+    """[{output, destination, address, target}] for all eight outputs, in order: his table of where each output goes. It does not depend on a reading (it is what is wired, not what is
+    switched), so it is the same whether or not the matrix answered. An address or stream he gave none for is an empty string."""
+    rows = []
+    for number in range(1, OUTPUTS + 1):
+        destination, address, target = OUTPUT_ASSIGNMENTS.get(number, ("", "", ""))
+        rows.append({"output": number, "destination": destination, "address": address, "target": target})
+    return rows
+
+
+def input_rows(routing) -> list:
+    """[{input, name, outputs}] for all eight inputs, in order: the owner's table of what is plugged into the matrix. `outputs` are the outputs that carry that input in the READING
+    (an empty list means it feeds nothing now); with no reading it is None, which the page shows as unknown and never as nothing."""
+    rows = []
+    for number in range(1, INPUTS + 1):
+        carried = None if routing is None else [output for output, source in enumerate(routing, start=1) if source == number]
+        rows.append({"input": number, "name": INPUT_NAMES.get(number) or BLANK_NAME, "blank": number not in INPUT_NAMES, "outputs": carried})
     return rows
 
 
@@ -174,7 +216,7 @@ def _preset_view(preset: Preset, routing, switching: bool) -> dict:
     wrong = differences(routing, preset)
     return {"key": preset.key, "title": preset.title, "group": preset.group, "configured": preset.configured, "needs_confirm": preset.needs_confirm,
             "active": bool(routing is not None and not switching and preset.configured and not wrong), "differs": wrong,
-            "routes": [{"input": source, "input_name": INPUT_NAMES.get(source, f"Input {source}"), "outputs": list(outs)} for source, outs in preset.routes]}
+            "routes": [{"input": source, "input_name": INPUT_NAMES.get(source) or BLANK_NAME, "outputs": list(outs)} for source, outs in preset.routes]}
 
 
 # ---- The link ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -307,7 +349,7 @@ class Switcher:
 
     def _view(self, routing, checked_at, reachable, switching: bool, error) -> dict:
         return {"reachable": reachable, "switching": switching, "routing": list(routing) if routing is not None else None, "checked_at": checked_at,
-                "active": None if switching else active_preset(routing), "outputs": output_rows(routing),
+                "active": None if switching else active_preset(routing), "outputs": output_rows(routing), "inputs": input_rows(routing), "assignments": output_assignments(),
                 "presets": [_preset_view(PRESETS[key], routing, switching) for key in PRESET_ORDER], "error": error}
 
     def _remember(self, routing, began=None) -> tuple:

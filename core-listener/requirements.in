@@ -2,4 +2,4 @@
 # requirements.txt (generated, never edited by hand): `python ops/lock_requirements.py`. The image installs with --require-hashes, so a changed or
 # swapped package on PyPI is refused instead of installed.
 fastapi==0.162.5
-uvicorn==0.54.0
+uvicorn==0.55.0

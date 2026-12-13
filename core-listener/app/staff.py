@@ -42,8 +42,59 @@ OPEN_SHOWN_SECONDS = 7 * 24 * 3600
 DONE_SHOWN_SECONDS = 24 * 3600
 LIST_CAP = 100
 MAX_NOTE_CHARS = 200
+MAX_CLIP_CHARS = 120                       # the title of the clip that was playing when a red alarm began (a file name; longer ones are cut before they are stored)
+MAX_CLIPS_PER_FAILURE = 5                  # a flapping playout can raise many alarms in one failure; the distinct clips are kept up to this many
+REPORTS_DAYS_DEFAULT = 30                  # the super user's incident reports reach back this far unless he asks for more
+REPORTS_DAYS_MAX = 365
+REPORTS_CAP = 200                          # and show at most this many, newest first, with a count of the rest
 MAX_ASSIGNEES = 10
 MAX_ROW_DATA_CHARS = 2000
+
+# The resolve form (his words, 2026-11-16: "the best and most professional and convenient option"): two choices and an optional note. A row stores only the short key; the words below are what
+# the Staff page offers and what the reports show. The keys are fixed forever (a stored key must always have a meaning); a label may be reworded, and a new pair is added at the END.
+# "other" in either list needs the note written (OTHER_KEY).
+RESOLVE_CAUSES = (
+    ("player_stopped", "The player stopped or crashed"),
+    ("clip_or_playlist", "A bad, missing or wrong clip or playlist"),
+    ("ran_out", "Nothing was scheduled (the playlist ran out)"),
+    ("source_feed", "The incoming source or feed was lost"),
+    ("network", "Network or connection problem"),
+    ("encoder_zixi", "Encoder or Zixi problem"),
+    ("power_hardware", "Power or hardware fault"),
+    ("false_alarm", "False alarm (nothing was wrong)"),
+    ("not_found", "Cause not found"),
+    ("other", "Other (explain in the details)"),
+)
+RESOLVE_FIXES = (
+    ("restarted_player", "Restarted the player"),
+    ("restarted_server", "Restarted the server"),
+    ("fixed_playlist", "Fixed or reloaded the playlist or clip"),
+    ("switched_backup", "Switched to the backup server"),
+    ("fixed_connection", "Fixed the network or cable connection"),
+    ("restarted_encoder", "Restarted the encoder"),
+    ("recovered_itself", "It recovered by itself"),
+    ("nothing_needed", "Nothing needed"),
+    ("escalated", "Passed it on for help"),
+    ("other", "Other (explain in the details)"),
+)
+OTHER_KEY = "other"
+_RESOLVE_LISTS = {"cause": dict(RESOLVE_CAUSES), "fix": dict(RESOLVE_FIXES)}
+
+
+def resolve_label(which: str, key) -> Optional[str]:
+    """The words for a stored resolve key ("cause" or "fix"), or None for no key (an old finish, or an answer the super user left out) and for a key this version does not know."""
+    options = _RESOLVE_LISTS.get(which)
+    return options.get(key) if options is not None and isinstance(key, str) else None
+
+
+def resolve_options() -> dict:
+    """Both lists for the Staff page, as {"causes": [{"key", "label"}], "fixes": [...]} in the order they are offered."""
+    return {"causes": [{"key": key, "label": label} for key, label in RESOLVE_CAUSES], "fixes": [{"key": key, "label": label} for key, label in RESOLVE_FIXES]}
+
+
+def _choice_ok(which: str, value) -> bool:
+    """A stored answer: a listed key, or "" for 'not stated' (only the super user may leave one out)."""
+    return isinstance(value, str) and (value == "" or value in _RESOLVE_LISTS[which])
 FUTURE_ALLOWED = timedelta(days=1)
 ACTIVE_FAILURE_SECONDS = 24 * 3600         # an open failure this young is still an ALARM: it is handed to a late starter, shown on the dashboard strip and sounds the Staff page siren
 AUTO = "system"                            # the `by` of an assignment made by the system itself; a reserved name, so no person can ever be called this
@@ -52,7 +103,11 @@ ALERTS_SHOWN = 6                           # the dashboard strip lists at most t
 
 # A node drops any row whose kind is not in this list (row_problem), so a NEW kind must be deployed on the standby VPS first, then Core (the unpublished design notes part 15).
 KINDS = ("person_added", "person_password", "person_disabled", "person_deleted", "shift_started", "shift_finished",
-         "failure_opened", "failure_extended", "failure_assigned", "failure_unassigned", "failure_done", "failure_acknowledged")
+         "failure_opened", "failure_extended", "failure_assigned", "failure_unassigned", "failure_done", "failure_acknowledged", "person_role")
+
+# The two roles of a person (his request, 2026-11-16). "staff" is the default; "admin" is a supervisor the super user names: they may sign in to the control page from any device and use
+# the shift, matrix, encoder and report doors, but never add, reset, disable, delete, assign or change a role. The super user is not a person and has no role here.
+ROLES = ("staff", "admin")
 
 _USERNAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,22}[a-z0-9]")
 _RESERVED = frozenset({"admin", "administrator", "super", "superuser", "root", "system", "watchdog"})
@@ -120,6 +175,32 @@ def staff_password_problem(password) -> Optional[str]:
     return None
 
 
+MIN_ADMIN_PASSWORD_CHARS = 12
+
+
+def admin_password_problem(password) -> Optional[str]:
+    """None when this password is long enough for an admin to sign in from OUTSIDE the office, else one plain sentence that never contains it. A staff person's simple password is safe only
+    because staff sign in solely through the office door; an admin may sign in from any device on the internet, so the door no longer protects it and the length has to. The check is made at
+    sign-in (the only moment the password is in the clear), so nothing is stored about it. At the office door the staff rule is unchanged."""
+    problem = staff_password_problem(password)
+    if problem:
+        return problem
+    if len(password) < MIN_ADMIN_PASSWORD_CHARS:
+        return f"an admin signs in from outside the office with a password of at least {MIN_ADMIN_PASSWORD_CHARS} characters; ask the super user to set a longer one"
+    return None
+
+
+def admin_set_password_problem(password) -> Optional[str]:
+    """What the SUPER USER is told when he sets an admin's password: the staff rule first (in its own words), then the length an admin needs. Without this a short password could be
+    stored for an admin and would simply never let them in from outside the office, with no hint why (his request of 2026-11-17: set or reset a password for anyone, an admin too)."""
+    problem = staff_password_problem(password)
+    if problem:
+        return problem
+    if len(password) < MIN_ADMIN_PASSWORD_CHARS:
+        return f"a password for an admin must be at least {MIN_ADMIN_PASSWORD_CHARS} characters, because an admin signs in from outside the office"
+    return None
+
+
 def hash_problem(value) -> Optional[str]:
     if not isinstance(value, str) or not _HASH.fullmatch(value):
         return "That is not a password hash made by the sign-in module."
@@ -167,19 +248,25 @@ def _data_problem(kind: str, person, data: dict) -> Optional[str]:
         ok = keys("hash") and bool(_USERNAME.fullmatch(person)) and not hash_problem(data["hash"])
     elif kind in ("person_disabled", "person_deleted"):
         ok = keys() and bool(_USERNAME.fullmatch(person))
+    elif kind == "person_role":
+        ok = keys("role") and bool(_USERNAME.fullmatch(person)) and isinstance(data["role"], str) and data["role"] in ROLES
     elif kind == "shift_started":
         ok = keys() and bool(_USERNAME.fullmatch(person))
     elif kind == "shift_finished":
         ok = keys("by") and bool(_USERNAME.fullmatch(person)) and by_ok(data["by"])
     elif kind in ("failure_opened", "failure_extended"):
-        ok = (keys("fid", "studio", "cause", "display") and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and isinstance(data["studio"], str) and bool(_STUDIO.fullmatch(data["studio"]))
+        # `clip` (the clip playing when the alarm began) is optional: a row written before 2026-11-16 has no such key and stays valid.
+        ok = ((keys("fid", "studio", "cause", "display") or (keys("fid", "studio", "cause", "display", "clip") and _clean(data["clip"], 1, MAX_CLIP_CHARS)))
+              and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and isinstance(data["studio"], str) and bool(_STUDIO.fullmatch(data["studio"]))
               and _clean(data["cause"], 1, 80) and _clean(data["display"], 1, 80))
     elif kind == "failure_assigned":
         ok = keys("fid", "people", "by") and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and names(data["people"]) and by_ok(data["by"])
     elif kind == "failure_unassigned":
         ok = keys("fid", "username") and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and isinstance(data["username"], str) and not username_problem(data["username"])
     elif kind == "failure_done":
-        ok = keys("fid", "note", "by") and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and _clean(data["note"], 0, MAX_NOTE_CHARS) and by_ok(data["by"])
+        # `cause` and `fix` (the resolve form's two answers) are optional as a PAIR: a row written before 2026-11-16, or by the super user with neither, has neither key.
+        shape = keys("fid", "note", "by") or (keys("fid", "note", "by", "cause", "fix") and _choice_ok("cause", data["cause"]) and _choice_ok("fix", data["fix"]))
+        ok = shape and person == "" and bool(_FID.fullmatch(str(data["fid"]))) and _clean(data["note"], 0, MAX_NOTE_CHARS) and by_ok(data["by"])
     elif kind == "failure_acknowledged":                           # `by` is a staff username, never "super" (a reserved name, so username_problem refuses it)
         ok = (keys("fid", "by") and person == "" and isinstance(data["fid"], str) and bool(_FID.fullmatch(data["fid"])) and isinstance(data["by"], str)
               and not username_problem(data["by"]))
@@ -231,7 +318,7 @@ def _accounts(ordered: list) -> tuple:
             who, data, at, row_id = row["person"], row["data"], row["at"], row["id"]
             if kind == "person_added":
                 if who not in people:
-                    people[who] = {"display": data["display"], "hash": data["hash"], "tag": pw_tag(data["hash"]), "active": True, "added_at": at}
+                    people[who] = {"display": data["display"], "hash": data["hash"], "tag": pw_tag(data["hash"]), "active": True, "added_at": at, "role": "staff"}
                     if who in former:
                         since[who] = row_id
             elif who in people:
@@ -252,29 +339,45 @@ def replay(rows) -> dict:
             unique.setdefault(row["id"], row)
     ordered = [unique[key] for key in sorted(unique)]
     people, former, since = _accounts(ordered)
-    shifts, failures = {}, {}
+    shifts, failures, shift_log = {}, {}, []
     creators = [r for r in ordered if r.get("kind") == "failure_opened"]
     others = [r for r in ordered if r.get("kind") not in ("person_added", "failure_opened")]
     for row in creators + others:
         try:
-            if row["kind"] in ("person_password", "person_disabled", "shift_started") and row["id"] < since.get(row["person"], ""):
+            if row["kind"] in ("person_password", "person_disabled", "shift_started", "person_role") and row["id"] < since.get(row["person"], ""):
                 continue                                           # it belongs to an account of that name that has since been deleted
-            _apply(row, people, shifts, failures)
+            _apply(row, people, shifts, failures, shift_log, former)
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
-    return {"people": people, "shifts": shifts, "failures": failures, "former": former}
+    return {"people": people, "shifts": shifts, "failures": failures, "former": former, "shift_log": shift_log}
 
 
-def _apply(row: dict, people: dict, shifts: dict, failures: dict) -> None:
+def _close_shift(log: list, who: str, at: str) -> None:
+    """Ends the open entry of `who` in the shift log (the newest one without an end)."""
+    for entry in reversed(log):
+        if entry["who"] == who and entry["end"] is None:
+            entry["end"] = at
+            return
+
+
+def _apply(row: dict, people: dict, shifts: dict, failures: dict, log: Optional[list] = None, former: Optional[dict] = None) -> None:
+    log = [] if log is None else log
+    former = {} if former is None else former
     kind, who, data, at = row["kind"], row["person"], row["data"], row["at"]
     if kind == "person_password":
         if who in people:
             people[who]["hash"], people[who]["tag"] = data["hash"], pw_tag(data["hash"])
+    elif kind == "person_role":
+        if who in people:
+            people[who]["role"] = data["role"]
     elif kind == "person_disabled":
         if who in people:
             people[who]["active"] = False
+            if who in shifts:
+                _close_shift(log, who, at)
             shifts.pop(who, None)
     elif kind == "person_deleted":                                 # the account itself is handled in _accounts; here is what it leaves behind
+        _close_shift(log, who, at)                                  # the log keeps the shift up to the deletion, so history still says who was on
         shifts.pop(who, None)
         for failure in failures.values():
             if failure["done"] is None and who in failure["people"]:
@@ -282,17 +385,24 @@ def _apply(row: dict, people: dict, shifts: dict, failures: dict) -> None:
     elif kind == "shift_started":
         if who in people and people[who]["active"] and who not in shifts:
             shifts[who] = at
+            log.append({"who": who, "start": at, "end": None})
+        elif who not in people and who in former and not any(e["who"] == who and e["end"] is None for e in log):
+            log.append({"who": who, "start": at, "end": None})      # someone deleted later: their shift is history, not a current shift
     elif kind == "shift_finished":
+        _close_shift(log, who, at)
         shifts.pop(who, None)
     elif kind == "failure_opened":
         if data["fid"] not in failures:
             failures[data["fid"]] = {"fid": data["fid"], "studio": data["studio"], "cause": data["cause"], "latest_cause": data["cause"], "display": data["display"],
-                                     "first_at": at, "opened_at": at, "last_at": at, "alarms": 1, "people": [], "acknowledged": [], "done": None}
+                                     "first_at": at, "opened_at": at, "last_at": at, "alarms": 1, "people": [], "acknowledged": [], "done": None,
+                                     "clips": [data["clip"]] if data.get("clip") else []}
     elif kind == "failure_extended":
         failure = failures.get(data["fid"])
         if failure is not None and failure["done"] is None:
             failure["alarms"] += 1
             failure["latest_cause"] = data["cause"]
+            if data.get("clip") and data["clip"] not in failure["clips"] and len(failure["clips"]) < MAX_CLIPS_PER_FAILURE:
+                failure["clips"].append(data["clip"])
             failure["first_at"], failure["last_at"] = min(failure["first_at"], at), max(failure["last_at"], at)
     elif kind == "failure_assigned":
         failure = failures.get(data["fid"])
@@ -307,7 +417,7 @@ def _apply(row: dict, people: dict, shifts: dict, failures: dict) -> None:
     elif kind == "failure_done":
         failure = failures.get(data["fid"])
         if failure is not None and failure["done"] is None:
-            failure["done"] = {"by": data["by"], "at": at, "note": data["note"]}
+            failure["done"] = {"by": data["by"], "at": at, "note": data["note"], "cause": data.get("cause") or None, "fix": data.get("fix") or None}
     elif kind == "failure_acknowledged":
         # Kept even if the failure is already Done in this picture: the press was made on the other node a moment before it heard of Done, and WHEN a person responded is a fact. Rows are
         # applied in time order, so a person's earliest press is the one that lands and a second row from the same person (both nodes pressed) changes nothing.
@@ -332,6 +442,19 @@ def _require_staff(state: dict, actor) -> str:
     return actor.name
 
 
+def role_of(state: dict, username) -> Optional[str]:
+    """"staff" or "admin" for an ACTIVE person, None for anyone else (unknown, disabled, deleted, not even a name). A role is only ever read through here, so a person who is gone has no
+    role at all and nothing that asks "is this an admin" can say yes by accident."""
+    info = state["people"].get(username) if isinstance(username, str) else None
+    if info is None or not info["active"]:
+        return None
+    return info.get("role", "staff")
+
+
+def is_admin(state: dict, username) -> bool:
+    return role_of(state, username) == "admin"
+
+
 def _text(value, label: str, low: int, high: int) -> str:
     if not _clean(value, low, high):
         raise StaffError(f"{label} is not valid.")
@@ -351,6 +474,25 @@ def _failure(state: dict, fid, open_only: bool = True) -> dict:
     if open_only and failure["done"] is not None:
         raise StaffError("That failure is already finished.")
     return failure
+
+
+def _resolve_answers(args: dict, required: bool, note: str) -> tuple:
+    """(cause, fix) from a Done request, as keys ("" for one left out). A staff person must give both; the super user may give none, one or both. A key outside the lists, and "other" without a
+    written note, are refused with a sentence that says what to do."""
+    answers = []
+    for which, ask in (("cause", "Choose what the cause was."), ("fix", "Choose what you did.")):
+        value = args.get(which)
+        if value is None or value == "":
+            if required:
+                raise StaffError(ask)
+            answers.append("")
+            continue
+        if not _choice_ok(which, value):
+            raise StaffError("That is not one of the choices. " + ask)
+        answers.append(value)
+    if OTHER_KEY in answers and not note:
+        raise StaffError("You chose Other: write what happened in the details.")
+    return answers[0], answers[1]
 
 
 def plan(state: dict, actor, action, args, now: datetime, node: str, nonce: str) -> dict:
@@ -381,6 +523,14 @@ def plan(state: dict, actor, action, args, now: datetime, node: str, nonce: str)
         if hash_problem(args.get("password_hash")):
             raise StaffError(hash_problem(args.get("password_hash")))
         return make("person_password", name, {"hash": args["password_hash"]})
+    if action in ("make_admin", "make_staff"):             # his request (2026-11-16): the super user names a supervisor, and can take it back; nobody else can
+        _require_super(actor)
+        username = args.get("username")
+        info = _active_person(state, username)
+        role = "admin" if action == "make_admin" else "staff"
+        if info.get("role", "staff") == role:
+            raise StaffError(f"{info['display']} is already {'an admin' if role == 'admin' else 'a staff member, not an admin'}.")
+        return make("person_role", username, {"role": role})
     if action == "disable_person":
         _require_super(actor)
         username = args.get("username")
@@ -447,7 +597,11 @@ def plan(state: dict, actor, action, args, now: datetime, node: str, nonce: str)
             by = _require_staff(state, actor)
             if by not in failure["people"]:
                 raise StaffError("Only a person this failure is assigned to can finish it.")
-        return make("failure_done", "", {"fid": failure["fid"], "note": note, "by": by})
+        cause, fix = _resolve_answers(args, required=actor != SUPER, note=note)
+        data = {"fid": failure["fid"], "note": note, "by": by}
+        if cause or fix:
+            data.update(cause=cause, fix=fix)                         # both keys together ("" for an answer the super user left out); with neither the row keeps the shape every node accepts
+        return make("failure_done", "", data)
     if action == "acknowledge":                                  # "I am on it": it says "seen", not "owned" (it assigns nothing and does not allow Done)
         if actor == SUPER:
             raise StaffError("Only a staff member says they are on it. You have Assign and Done.")
@@ -461,21 +615,32 @@ def plan(state: dict, actor, action, args, now: datetime, node: str, nonce: str)
     raise StaffError("That action is not known.")
 
 
-def failure_row(state: dict, studio, cause, display, when: datetime, node: str, nonce: str, gap: float = FAILURE_GAP_SECONDS) -> dict:
+def _clip_for_row(clip) -> Optional[str]:
+    """The clip title as a row may hold it: one line, cut to MAX_CLIP_CHARS, or None when there is nothing real to keep (not text, empty, or only control characters)."""
+    if not isinstance(clip, str):
+        return None
+    flat = " ".join("".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in clip).split())
+    return flat[:MAX_CLIP_CHARS].rstrip() or None
+
+
+def failure_row(state: dict, studio, cause, display, when: datetime, node: str, nonce: str, gap: float = FAILURE_GAP_SECONDS, clip=None) -> dict:
     """The row that records one red alarm: it joins the open failure of the same key when this alarm is within `gap` seconds of that failure's last alarm, otherwise it opens a new one.
     The key (the argument and row field are still called `studio`, so rows keep the shape both nodes already agree on) is the PLAYOUT's id, e.g. MAIN-USA: since 2026-11-01 a failure
     is counted per playout, even for two playouts on one PC.
-    A failure someone marked Done is never joined: an alarm after Done is a new failure."""
+    A failure someone marked Done is never joined: an alarm after Done is a new failure.
+    `clip` is the title of the clip that was playing when the alarm began (the report for the super user shows it); with none, the row has no such key, exactly as before."""
     if not isinstance(studio, str) or not _STUDIO.fullmatch(studio):
         raise StaffError("bad studio name")
     if not _clean(cause, 1, 80) or not _clean(display, 1, 80) or not _aware(when):
         raise StaffError("bad failure details")
     openings = [f for f in state["failures"].values() if f["studio"] == studio and f["done"] is None]
     latest = max(openings, key=lambda f: f["last_at"]) if openings else None
+    kept = _clip_for_row(clip)
+    extra = {"clip": kept} if kept else {}
     if latest is not None and abs((_utc(when) - datetime.fromisoformat(latest["last_at"])).total_seconds()) <= gap:
-        return make_row("failure_extended", "", {"fid": latest["fid"], "studio": studio, "cause": cause, "display": display}, when, node, nonce)
+        return make_row("failure_extended", "", {"fid": latest["fid"], "studio": studio, "cause": cause, "display": display, **extra}, when, node, nonce)
     fid = f"{_utc(when):%Y%m%dT%H%M%S}-{studio}"
-    return make_row("failure_opened", "", {"fid": fid, "studio": studio, "cause": cause, "display": display}, when, node, nonce)
+    return make_row("failure_opened", "", {"fid": fid, "studio": studio, "cause": cause, "display": display, **extra}, when, node, nonce)
 
 
 # ---- Automatic assignment (asked 2026-11-08) ----------------------------------------------------------------------------------------------------
@@ -564,8 +729,8 @@ def _failure_lists(state: dict, now: datetime) -> tuple:
     done_items.sort(key=lambda f: f["done"]["at"], reverse=True)
     shown_open = [{"fid": f["fid"], "studio": f["studio"], "cause": f["cause"], "latest_cause": f["latest_cause"], "display": f["display"], "first_at": f["first_at"],
                    "last_at": f["last_at"], "alarms": f["alarms"], "people": list(f["people"]), "seen": _seen(f)} for f in open_items[:LIST_CAP]]
-    shown_done = [{"fid": f["fid"], "studio": f["studio"], "display": f["display"], "done_by": _who(state, f["done"]["by"]), "done_at": f["done"]["at"], "note": f["done"]["note"]}
-                  for f in done_items[:LIST_CAP]]
+    shown_done = [{"fid": f["fid"], "studio": f["studio"], "display": f["display"], "done_by": _who(state, f["done"]["by"]), "done_at": f["done"]["at"], "note": f["done"]["note"],
+                   "cause": resolve_label("cause", f["done"]["cause"]), "fix": resolve_label("fix", f["done"]["fix"])} for f in done_items[:LIST_CAP]]
     return shown_open, shown_done
 
 
@@ -586,6 +751,14 @@ def staff_view(state: dict, username: str, now: datetime) -> dict:
     return {"me": me, "roster": roster, "failures": failures, "done": done}
 
 
+def admin_view(state: dict, username, now: datetime) -> dict:
+    """What a signed-in ADMIN's control page shows: exactly what a staff person sees (themselves, who is on shift by display name, the open failures, what finished in the last day) and
+    the role. Nothing to manage: no list of accounts, no places count, no usernames of anyone else, no hash. Anyone who is not an active admin is refused."""
+    if not is_admin(state, username):
+        raise StaffError("Only an admin can see this.")
+    return {**staff_view(state, username, now), "role": "admin"}
+
+
 def public_alerts(state: dict, now: datetime) -> dict:
     """What the dashboard strip shows every visitor about the open, recent failures: the playout, how long it has been open, and the DISPLAY NAMES of who holds it and who said they are on
     it. Display names are already public (the 'On shift' chip); no username, no password hash, no note and no cause text is here. Newest first, at most ALERTS_SHOWN, the rest counted."""
@@ -602,13 +775,90 @@ def panel_view(state: dict, now: datetime) -> dict:
     people = []
     for name, info in sorted(state["people"].items()):
         since = state["shifts"].get(name)
-        people.append({"username": name, "display": info["display"], "active": info["active"], "on_shift": since is not None, "since": since, "long": bool(since) and _is_long(since, now)})
+        people.append({"username": name, "display": info["display"], "active": info["active"], "role": info.get("role", "staff"), "on_shift": since is not None, "since": since,
+                       "long": bool(since) and _is_long(since, now)})
     roster = [{"username": name, "display": state["people"][name]["display"], "since": since_at, "long": _is_long(since_at, now)} for name, since_at in _on_shift(state)]
     failures, done = _failure_lists(state, now)
     for item in failures:
         item["people"] = [{"username": name, "display": _who(state, name)} for name in item["people"]]
         item["seen"] = [{"username": seen["by"], "display": _who(state, seen["by"]), "at": seen["at"], "after_s": seen["after_s"]} for seen in item["seen"]]
     return {"slots": {"active": sum(1 for p in state["people"].values() if p["active"]), "max": MAX_ACTIVE_STAFF}, "people": people, "roster": roster, "failures": failures, "done": done}
+
+
+# ---- Incident reports (asked 2026-11-16) ---------------------------------------------------------------------------------------------------------
+# His words: whenever there is a red alert and the staff fill in the form, he wants to see on the back end what they filled in, what happened and what clip was playing. Everything
+# below is READ from the same rows the Staff page writes; nothing new is stored by this function. Unknown stays unknown: a clip nobody recorded (every failure before the clip was
+# kept) is None, never "no clip", and a failure finished without a note has note "" and the page says so.
+def _span(start_iso: str, end_iso: str) -> Optional[float]:
+    seconds = (datetime.fromisoformat(end_iso) - datetime.fromisoformat(start_iso)).total_seconds()
+    return seconds if seconds >= 0 else None                      # a time dated before the red (the two servers' clocks disagree) is not measured, never zero or negative
+
+
+def _shift_intervals(state: dict, now: datetime) -> list:
+    """[(username, start, stop)] for every shift in the log. A shift still open counts to `now`, and one nobody ended for over 48 hours only to the 48 hour mark (the report's own rule)."""
+    current = _utc(now)
+    spans = []
+    for entry in state.get("shift_log", []):
+        start = datetime.fromisoformat(entry["start"])
+        stop = datetime.fromisoformat(entry["end"]) if entry["end"] else min(current, start + timedelta(seconds=LONG_SHIFT_SECONDS))
+        if stop > start:
+            spans.append((entry["who"], start, stop))
+    return spans
+
+
+def _on_shift_at(spans: list, moment: datetime) -> list:
+    """The usernames on shift at `moment`: a shift covers its start and not its end, so a hand-over at one instant names one person."""
+    return sorted({who for who, start, stop in spans if start <= moment < stop})
+
+
+def incident_reports(state: dict, now: datetime, days: int = REPORTS_DAYS_DEFAULT) -> dict:
+    """{"days", "total", "open", "done", "shown", "more", "reports"}: the failures that began in the last `days` days, newest first, at most REPORTS_CAP. Each report has the playout, the
+    first cause and the latest, the number of alarms and when the first and last began, the clips that were playing (a list; empty when none was recorded), who held it (display names), who
+    pressed "I am on it" and how long after the red, and, for a finished one, who finished it, when, how long after the red and the note they wrote."""
+    days = min(max(int(days), 1), REPORTS_DAYS_MAX) if isinstance(days, int) and not isinstance(days, bool) else REPORTS_DAYS_DEFAULT
+    current = _utc(now)
+    chosen = [f for f in state["failures"].values() if (current - datetime.fromisoformat(f["first_at"])).total_seconds() <= days * 86400]
+    chosen.sort(key=lambda f: (f["first_at"], f["fid"]), reverse=True)
+    spans = _shift_intervals(state, now)
+    window_start = current - timedelta(days=days)
+    people: dict = {}
+    for who, start, stop in spans:
+        seconds = (min(stop, current) - max(start, window_start)).total_seconds()
+        if seconds <= 0:
+            continue
+        slot = people.setdefault(who, {"shifts": 0, "seconds": 0.0, "failures": 0, "on_it": 0, "done": 0})
+        slot["shifts"] += 1
+        slot["seconds"] += seconds
+    on_shift = {}
+    for failure in chosen:
+        began = datetime.fromisoformat(failure["opened_at"])
+        on_shift[failure["fid"]] = _on_shift_at(spans, began)
+        for who in on_shift[failure["fid"]]:
+            people.setdefault(who, {"shifts": 0, "seconds": 0.0, "failures": 0, "on_it": 0, "done": 0})["failures"] += 1
+        for seen in failure["acknowledged"]:
+            people.setdefault(seen["by"], {"shifts": 0, "seconds": 0.0, "failures": 0, "on_it": 0, "done": 0})["on_it"] += 1
+        if failure["done"] is not None and failure["done"]["by"] != "super":
+            people.setdefault(failure["done"]["by"], {"shifts": 0, "seconds": 0.0, "failures": 0, "on_it": 0, "done": 0})["done"] += 1
+    by_person = []
+    for who, slot in people.items():
+        hours = slot["seconds"] / 3600.0
+        by_person.append({"display": _who(state, who), "shifts": slot["shifts"], "hours": round(hours, 1), "failures": slot["failures"], "on_it": slot["on_it"], "done": slot["done"],
+                          "per_day": round(slot["failures"] / (hours / 24.0), 1) if hours >= 1 else None})       # per 24 hours on shift: None under an hour, never a huge made-up rate
+    by_person.sort(key=lambda p: (-p["failures"], p["display"].casefold(), p["display"]))
+    reports = []
+    for failure in chosen[:REPORTS_CAP]:
+        done = failure["done"]
+        reports.append({"on_shift": [_who(state, who) for who in on_shift[failure["fid"]]], 
+            "fid": failure["fid"], "playout": failure["display"], "endpoint": failure["studio"], "cause": failure["cause"], "latest_cause": failure["latest_cause"],
+            "alarms": failure["alarms"], "red_at": failure["first_at"], "last_alarm_at": failure["last_at"], "clips": list(failure.get("clips", [])),
+            "assigned": [_who(state, name) for name in failure["people"]],
+            "on_it": [{"display": _who(state, seen["by"]), "at": seen["at"], "after_s": _span(failure["opened_at"], seen["at"])} for seen in failure["acknowledged"]],
+            "status": "open" if done is None else "done",
+            "done": None if done is None else {"by": _who(state, done["by"]), "at": done["at"], "after_s": _span(failure["opened_at"], done["at"]), "note": done["note"],
+                                    "cause": resolve_label("cause", done["cause"]), "fix": resolve_label("fix", done["fix"])},
+        })
+    return {"days": days, "total": len(chosen), "open": sum(1 for f in chosen if f["done"] is None), "done": sum(1 for f in chosen if f["done"] is not None),
+            "shown": len(reports), "more": max(0, len(chosen) - len(reports)), "by_person": by_person, "reports": reports}
 
 
 # ---- The staff sign-in cookie --------------------------------------------------------------------------------------------------------------------

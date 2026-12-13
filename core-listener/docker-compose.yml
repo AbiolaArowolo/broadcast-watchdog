@@ -1,6 +1,6 @@
 services:
   data-owner:
-    image: python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+    image: python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
     container_name: clarix-watchdog-data-owner
     user: "0:0"
     command: ["chown", "-R", "10001:10001", "/data"]
@@ -86,6 +86,14 @@ services:
       WATCHDOG_SUPER_PASSWORD_HASH: ${WATCHDOG_SUPER_PASSWORD_HASH:-}
       WATCHDOG_MATRIX_HOST: ${WATCHDOG_MATRIX_HOST:-}
       WATCHDOG_MATRIX_PORT: ${WATCHDOG_MATRIX_PORT:-7000}
+      WATCHDOG_ENCODER_USER: ${WATCHDOG_ENCODER_USER:-}
+      WATCHDOG_ENCODER_PASSWORD: ${WATCHDOG_ENCODER_PASSWORD:-}
+      WATCHDOG_ZIXI_USER: ${WATCHDOG_ZIXI_USER:-}
+      WATCHDOG_ZIXI_PASSWORD: ${WATCHDOG_ZIXI_PASSWORD:-}
+      WATCHDOG_ZIXI_AMBER_SECONDS: ${WATCHDOG_ZIXI_AMBER_SECONDS:-}
+      WATCHDOG_ZIXI_RED_SECONDS: ${WATCHDOG_ZIXI_RED_SECONDS:-}
+      WATCHDOG_ZOWIE_USER: ${WATCHDOG_ZOWIE_USER:-}
+      WATCHDOG_ZOWIE_PASSWORD: ${WATCHDOG_ZOWIE_PASSWORD:-}
     command: ["python", "-m", "app.serve", "--host", "0.0.0.0", "--port", "8420", "--timeout-graceful-shutdown", "3", "--no-proxy-headers"]
     stop_grace_period: 8s
     healthcheck:
@@ -103,7 +111,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   cloudflared:
-    image: cloudflare/cloudflared:2026.11.0@sha256:b94b96edf2c9c4360f8879c8580cfaa99077f19c849ec595ca2f711b27d4f344
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
     container_name: clarix-watchdog-cloudflared
     restart: unless-stopped
     cap_drop: [ALL]

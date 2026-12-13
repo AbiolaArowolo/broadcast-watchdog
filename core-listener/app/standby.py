@@ -26,6 +26,8 @@ from datetime import datetime
 from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
 
+from app.words import plural
+
 logger = logging.getLogger("standby")
 
 UP = "UP"
@@ -371,7 +373,7 @@ def assess_health(inputs: HealthInputs, config: HealthConfig) -> list:
                 problems.append(f"{name}: no copy received for {_minutes(age)}")
                 silent = True
         if silent and inputs.refusals_recent >= config.refusals_warn:
-            problems.append(f"{inputs.refusals_recent} posts were refused in the last {config.refusals_window_seconds // 60} minutes: a studio's key probably no longer "
+            problems.append(f"{plural(inputs.refusals_recent, 'post')} {'was' if inputs.refusals_recent == 1 else 'were'} refused in the last {plural(config.refusals_window_seconds // 60, 'minute')}: a studio's key probably no longer "
                             "matches the standby (run ops/standby_sync.py reconcile)")
     if inputs.smtp_ok is False:
         problems.append("the email login does not work, so alert emails could not be sent")

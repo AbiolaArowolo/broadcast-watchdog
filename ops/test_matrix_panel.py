@@ -83,7 +83,7 @@ function setTimeout(fn, ms) { timers.push({fn: fn, ms: ms, once: true}); }
 function setInterval(fn, ms) { timers.push({fn: fn, ms: ms, once: false}); }
 function look() {
   var groups = ids["mx-groups"].children;
-  return groups.map(function (box) { var button = box.children[1]; return {label: box.children[0].textContent, title: button.children[0].textContent, word: button.children[1].textContent, cls: button.className, disabled: button.disabled, pressed: button.attrs["aria-pressed"], routes: box.children[2].textContent}; });
+  return groups.map(function (box) { var button = box.children[1]; return {label: box.children[0].textContent, title: button.children[0].textContent, word: button.children[1].textContent, cls: button.className, disabled: button.disabled, pressed: button.attrs["aria-pressed"], parts: box.children.length}; });
 }
 """
 RUNNER = r"""
@@ -138,7 +138,7 @@ class PageStructureTests(unittest.TestCase):
             self.assertNotIn("innerHTML", function_body(name, pages.CARD_SCRIPT))
 
     def test_the_page_holds_no_address_no_setting_name_and_no_preset_name(self):
-        for text in ("192.168", "WATCHDOG_MATRIX", "7000", "MAIN PC", "BACKUP PC", "BRIGHTSIGN", "Main Server", "BrightSign"):
+        for text in ("192.168", "WATCHDOG_MATRIX", "7000", "MAIN SERVER", "BACKUP SERVER", "BRIGHTSIGN", "Main Server", "BrightSign"):
             self.assertNotIn(text, PAGE, text)         # presets, names and routes all come from the server after sign-in, so the page needs no edit when they change
 
     def test_it_is_ascii_without_the_forbidden_characters(self):
@@ -173,13 +173,16 @@ class ButtonStateTests(unittest.TestCase):
     def paint(self, view, extra=()):
         return node(load(view, extra) + ["look()", "ids['mx-line'].textContent", "ids['mx-progress'].hidden"])
 
-    def test_the_three_buttons_come_from_the_server_in_the_owners_order_with_their_group_labels_and_routes(self):
+    def test_the_three_buttons_come_from_the_server_in_the_owners_order_with_their_group_labels_and_nothing_written_under_them(self):
         *_, shown, headline, progress = self.paint(status_for(fx.LIVE_ROUTING))
-        self.assertEqual([item["title"] for item in shown], ["MAIN PC", "BACKUP PC", "BRIGHTSIGN PLAYER"])
+        self.assertEqual([item["title"] for item in shown], ["MAIN SERVER", "BACKUP SERVER", "BRIGHTSIGN PLAYER"])
         self.assertEqual([item["label"] for item in shown], ["NORMAL OPERATION", "BACKUP OPERATION", "EMERGENCY OPERATION"])
-        self.assertEqual(shown[0]["routes"], "Main Server USA to outputs 1, 2, 5; Main Server Caribbean to output 6")
-        self.assertEqual(shown[1]["routes"], "Backup Server USA to outputs 1, 2, 5; Backup Server Caribbean to output 6")
-        self.assertEqual(shown[2]["routes"], "BrightSign Player to outputs 1, 2, 3, 4, 5, 6")
+        self.assertEqual([item["parts"] for item in shown], [2, 2, 2])                  # his request 2026-11-23: only the label and the button, no "Main Server USA to outputs 1, 2, 5 ..." line under it
+
+    def test_the_route_description_is_gone_from_the_card_but_the_emergency_question_still_spells_the_routes_out(self):
+        self.assertNotIn("mx-routes", pages.CARD_STYLE + pages.CARD_SCRIPT + pages.CARD_HTML)
+        self.assertNotIn('el("div", mxRoutesText(preset)', pages.CARD_SCRIPT)
+        self.assertIn("This sends \" + mxRoutesText(preset) + \".", pages.CARD_SCRIPT)           # what a press would send is still said, but only in the question asked before anything is sent
 
     def test_when_nothing_matches_no_button_is_active_and_the_headline_says_so(self):
         *_, shown, headline, _ = self.paint(status_for(fx.LIVE_ROUTING))
@@ -192,10 +195,10 @@ class ButtonStateTests(unittest.TestCase):
         *_, shown, headline, _ = self.paint(status_for(fx.MAIN_ROUTING))
         self.assertEqual((shown[0]["word"], shown[0]["disabled"], shown[0]["pressed"], "mx-active" in shown[0]["cls"]), ("ACTIVE", True, "true", True))
         self.assertEqual([item["word"] for item in shown[1:]], ["not active", "not active"])
-        self.assertEqual(headline, "Active now: MAIN PC")
+        self.assertEqual(headline, "Active now: MAIN SERVER")
 
-    def test_brightsign_is_active_when_outputs_1_to_6_carry_input_1(self):
-        *_, shown, headline, _ = self.paint(status_for((1, 1, 1, 1, 1, 1, 7, 7)))
+    def test_brightsign_is_active_when_all_eight_outputs_carry_input_1(self):
+        *_, shown, headline, _ = self.paint(status_for(fx.EVERYTHING_ON_BRIGHTSIGN))
         self.assertEqual((shown[2]["word"], headline), ("ACTIVE", "Active now: BRIGHTSIGN PLAYER"))
 
     def test_an_unreachable_matrix_shows_no_active_preset_and_locks_every_button(self):
@@ -238,15 +241,64 @@ class ButtonStateTests(unittest.TestCase):
         view = status_for(fx.LIVE_ROUTING)
         view["presets"][2].update(configured=False, routes=[])
         *_, shown, _, _ = self.paint(view)
-        self.assertEqual((shown[2]["word"], shown[2]["disabled"], shown[2]["routes"]), ("outputs not set yet", True, "outputs not set yet"))
+        self.assertEqual((shown[2]["word"], shown[2]["disabled"]), ("outputs not set yet", True))
 
-    def test_the_eight_outputs_are_listed_with_their_input_and_name_and_an_unreadable_one_is_unknown(self):
-        view = status_for((2, 255, 2, 3, 7, 3, 7, 7))
-        rows = node(load(view, ["ids['mx-outputs'].children.map(function (r) { return r.children.map(function (c) { return c.textContent; }); })"]))[-1]
+    # Each cell is a name over a small line (a name, then "output 1" or "input 2"), so a cell's text is read as the list of its two lines.
+    CELLS = "function (r) { return r.children.map(function (c) { return c.children && c.children.length ? c.children.map(function (s) { return s.textContent; }) : c.textContent; }); }"
+
+    def test_the_outputs_table_names_each_output_by_what_it_is_for_not_by_its_number(self):
+        view = status_for(fx.MAIN_ROUTING)
+        rows = node(load(view, ["ids['mx-outputs'].children.map(" + self.CELLS + ")"]))[-1]
         self.assertEqual(len(rows), 8)
-        self.assertEqual(rows[0], ["1", "input 2", "Main Server USA"])
-        self.assertEqual(rows[1], ["2", "unknown", "unknown"])
-        self.assertEqual(rows[3], ["4", "input 3", "Main Server Caribbean"])
+        self.assertEqual(rows[0][0], ["USA Stream to Zixi to Site C", "output 1"])          # the stream label he wrote, with its number small
+        self.assertEqual(rows[2][0], ["USA Stream to Roku", "output 3"])                       # 2026-11-24: the 4-in-1's input 3 carries the USA stream to Roku
+        self.assertEqual(rows[4][0], ["USA Stream to Castr (ROKU)", "output 5"])               # a label with its own brackets keeps them (only a trailing address is split off)
+
+    def test_the_outputs_table_names_what_each_output_carries_now_with_its_input_number_small(self):
+        view = status_for((2, 255, 2, 3, 7, 3, 7, 7))
+        rows = node(load(view, ["ids['mx-outputs'].children.map(" + self.CELLS + ")"]))[-1]
+        self.assertEqual(rows[0][1], ["Main Server USA", "input 2"])
+        self.assertEqual(rows[1][1], "Unknown")                                                  # an unreadable output is unknown, never a guess
+        self.assertEqual(rows[3][1], ["Main Server Caribbean", "input 3"])
+
+    def test_the_outputs_table_says_where_each_output_goes_with_the_address_and_the_stream_small(self):
+        view = status_for(fx.MAIN_ROUTING)
+        rows = node(load(view, ["ids['mx-outputs'].children.map(" + self.CELLS + ")"]))[-1]
+        self.assertEqual(rows[0][2], ["Site C + Roku Encoder", "192.168.7.166  udp://@224.1.1.1:5005"])
+        self.assertEqual(rows[1][2], ["Site C + Roku Encoder", "192.168.7.166  udp://@224.1.1.1:5004"])
+        self.assertEqual(rows[2][2], ["Site C + Roku Encoder", "192.168.7.166"])
+        self.assertEqual(rows[4][2], ["Roku Backup Encoder", "192.168.7.168"])
+        self.assertEqual(rows[7][2], ["ZowieBox-SDI Encoder/Decoder", "192.168.7.165"])               # 2026-12-08: output 8 feeds the ZowieBox-SDI (was "Spare port")
+
+    def test_the_input_table_lists_all_eight_inputs_by_name_and_says_which_outputs_each_feeds_by_their_names(self):
+        view = status_for(fx.MAIN_ROUTING)
+        rows = node(load(view, ["ids['mx-inputs'].children.map(" + self.CELLS + ")"]))[-1]
+        self.assertEqual([row[0] for row in rows], [["BrightSign LS425 Player", "input 1"], ["Main Server USA", "input 2"], ["Main Server Caribbean", "input 3"], ["ZowieBox-SDI Encoder/Decoder", "input 4"],
+                                                   ["Backup Server Caribbean", "input 5"], ["BLANK", "input 6"], ["Backup Server USA", "input 7"], ["BLANK", "input 8"]])
+        self.assertEqual(rows[1][1], "USA Stream to Zixi to Site C (output 1), USA Stream to Zixi to Site C (output 2), USA Stream to Roku (output 3), USA Stream to Castr (ROKU) (output 5), Encoder USA Backup (output 7), ZowieBox-SDI Encoder/Decoder (output 8)")
+        self.assertEqual(rows[0][1], "Site C + Roku Encoder (output 4)")                            # BrightSign feeds only output 4 under MAIN since 2026-12-08
+        self.assertEqual(rows[3][1], "nothing now")                                              # the ZowieBox-SDI's own SDI out (input 4) feeds nothing under MAIN
+        self.assertEqual(rows[6][1], "nothing now")                                              # Backup Server USA: plugged in, feeding nothing under MAIN
+
+    def test_with_no_reading_each_input_says_unknown_never_nothing_now(self):
+        fake = fx.FakeMatrix(fx.MAIN_ROUTING)
+        fake.offline = True
+        view = matrix.Switcher(fake, sleep=lambda s: None).status()
+        view["core_reached"] = True
+        rows = node(load(view, ["ids['mx-inputs'].children.map(" + self.CELLS + ")"]))[-1]
+        self.assertTrue(all(row[1] == "unknown" for row in rows))
+        self.assertEqual(len(rows), 8)
+
+    def test_both_tables_fold_and_the_outputs_table_is_open_and_there_is_no_third_table(self):
+        self.assertIn('<details class="mx-fold" id="mx-fold-outputs" open>', PAGE)
+        self.assertIn('<details class="mx-fold" id="mx-fold-inputs">', PAGE)
+        self.assertEqual(PAGE.count('<table class="mx-table">'), 2)
+        for gone in ("mx-assignments", "mx-fold-assignments", "Output assignments", "Carries input"):
+            self.assertNotIn(gone, PAGE, gone)
+
+    def test_the_tables_are_filled_from_the_server_so_the_page_itself_holds_no_wiring(self):
+        for needle in ("192.168.7.16", "Encoder Site A", "Castr", "4-in-1", "Site C + Roku", "Roku Backup", "BLANK"):
+            self.assertNotIn(needle, PAGE, needle)
 
     def test_the_last_successful_switch_is_shown_with_who_and_when_and_survives_as_text(self):
         last = {"preset": "backup", "operator": "owner@mail.example", "at": "2026-11-09T11:45:00.123456+00:00"}
@@ -262,11 +314,11 @@ class PressFlowTests(unittest.TestCase):
         out = node(load(view, ["confirmAnswer = false", "mxPress('brightsign')", "[confirms.length, calls.length, mxBusy]", "confirms[0]"]))
         self.assertEqual(out[-2], [1, 0, False])
         self.assertIn("Put BRIGHTSIGN PLAYER on air?", out[-1])
-        self.assertIn("BrightSign Player to outputs 1, 2, 3, 4, 5, 6", out[-1])
+        self.assertIn("BrightSign LS425 Player to outputs 1, 2, 3, 4, 5, 6, 7, 8", out[-1])
 
     def test_the_emergency_press_after_ok_sends_the_preset_with_confirm_true_and_nothing_else(self):
         view = status_for(fx.MAIN_ROUTING)
-        done = {"status": 200, "data": {"ok": True, "state": "done", "message": "BRIGHTSIGN PLAYER is active.", "status": status_for((1, 1, 1, 1, 1, 1, 7, 7))}}
+        done = {"status": 200, "data": {"ok": True, "state": "done", "message": "BRIGHTSIGN PLAYER is active.", "status": status_for(fx.EVERYTHING_ON_BRIGHTSIGN)}}
         out = node(load(view, [f"responses.push({json.dumps(done)})", "mxPress('brightsign')", "calls.map(function (c) { return [c.path, c.options.method, JSON.parse(c.options.body)]; })", "ids['mx-msg'].textContent"]))
         self.assertEqual(out[-2], [["/control/panel/matrix", "POST", {"preset": "brightsign", "confirm": True}]])
         self.assertEqual(out[-1], "BRIGHTSIGN PLAYER is active.")
@@ -294,12 +346,12 @@ class PressFlowTests(unittest.TestCase):
         self.assertEqual(out[-1], [False, [True, False, False]])
 
     def test_a_failed_switch_marks_that_button_ERROR_with_the_outputs_and_never_active(self):
-        failed = {"status": 200, "data": {"ok": False, "state": "failed", "message": "The matrix did not confirm MAIN PC: output 5 shows input 7, wanted 2.", "failed_outputs": [{"output": 5, "wanted": 2, "got": 7}],
+        failed = {"status": 200, "data": {"ok": False, "state": "failed", "message": "The matrix did not confirm MAIN SERVER: output 5 shows input 7, wanted 2.", "failed_outputs": [{"output": 5, "wanted": 2, "got": 7}],
                                            "status": status_for(fx.LIVE_ROUTING)}}
         out = node(load(status_for(fx.LIVE_ROUTING), [f"responses.push({json.dumps(failed)})", "mxPress('main')", "look()", "ids['mx-msg'].textContent", "ids['mx-msg'].style.color"]))
         shown = out[-3]
         self.assertEqual((shown[0]["word"], "mx-error" in shown[0]["cls"]), ("ERROR: output 5 shows input 7", True))
-        self.assertEqual(out[-2], "The matrix did not confirm MAIN PC: output 5 shows input 7, wanted 2.")
+        self.assertEqual(out[-2], "The matrix did not confirm MAIN SERVER: output 5 shows input 7, wanted 2.")
         self.assertEqual(out[-1], "var(--bad)")
         self.assertFalse(any(item["word"] == "ACTIVE" for item in shown))
 
@@ -333,8 +385,8 @@ class PressFlowTests(unittest.TestCase):
         out = node(load(old, ["responses.push('defer'); mxLoad(false); deferreds.length", f"responses.push({json.dumps(done)}); mxPress('main'); ids['mx-line'].textContent",
                               f"deferreds[0].settle({json.dumps({'status': 200, 'data': old})}, false); ids['mx-line'].textContent"]))
         self.assertEqual(out[-3], 1)
-        self.assertEqual(out[-2], "Active now: MAIN PC")
-        self.assertEqual(out[-1], "Active now: MAIN PC")                                   # the late, older answer was dropped
+        self.assertEqual(out[-2], "Active now: MAIN SERVER")
+        self.assertEqual(out[-1], "Active now: MAIN SERVER")                                   # the late, older answer was dropped
 
     def test_a_poll_never_piles_up_behind_a_slow_one_and_a_refresh_waits_while_a_press_runs(self):
         out = node(["responses.push('defer'); mxLoad(false); mxLoad(false); calls.length", "mxLoad(true); calls.length", "mxBusy = true; mxLoad(true); calls.length"])
@@ -353,7 +405,7 @@ class PressFlowTests(unittest.TestCase):
         view = status_for(fx.MAIN_ROUTING)
         unreachable = {"status": 200, "data": {"ok": False, "state": "core_unreachable", "message": "Core did not answer in time. The matrix may or may not have switched."}}
         out = node(load(view, [f"responses.push({json.dumps(unreachable)}, 'defer')", "mxPress('backup'); [look(), ids['mx-line'].textContent]"]))
-        self.assertEqual(out[-1], [[], "Reading the matrix ..."])                          # no green MAIN PC while nobody knows what the matrix shows
+        self.assertEqual(out[-1], [[], "Reading the matrix ..."])                          # no green MAIN SERVER while nobody knows what the matrix shows
 
     def test_the_last_successful_switch_stays_on_the_card_right_after_a_press(self):
         last = {"preset": "main", "operator": "owner@mail.example", "at": "2026-11-09T11:45:00+00:00"}

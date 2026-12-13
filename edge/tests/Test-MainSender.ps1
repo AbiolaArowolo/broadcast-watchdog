@@ -436,18 +436,18 @@ Assert-Null (Get-InstaFileBlockNowPlaying -RootPath $fbBroken -NowUtc (New-Local
 # items below are shortened to four with the same total; the folder name and the total line are the real, literal text. (The helper's own "hh:mm:ss" form could never have made this.)
 $day8 = [datetime]::ParseExact("08.11.2026", "dd.MM.yyyy", [Globalization.CultureInfo]::InvariantCulture)
 $longItems = @(
-    @{ name = "C_Station.mp4"; dur = 7.0 },
+    @{ name = "C_Weceh Da.mp4"; dur = 7.0 },
     @{ name = "R_Rugomevocirik Tok Hetur Hed 1 (3jag).mp4"; dur = 10221.12 },
     @{ name = "R_COLIBEHO GIWUSO NABOSAHUZ Lokajo.mp4"; dur = 3518.72 },
-    @{ name = "R_Long Filler.mp4"; dur = 73382.76 }
+    @{ name = "R_Bijo Pifori.mp4"; dur = 73382.76 }
 )
 $fbLong = Join-Path $stateDir "FileBlock Over 24 Hours"
 New-FileBlockChannel $fbLong $day8 $longItems "ON" "12:00 AM" -1 "1200AM" "Sunday,November08,2026" "Total duration: 1.00:11:37" | Out-Null
 $script:FileBlockCache = @{}
 $l0 = Get-InstaFileBlockNowPlaying -RootPath $fbLong -NowUtc (New-LocalNow "08.11.2026 07:25:00")
-Assert-Equal $l0.filename "R_Long Filler.mp4" "a schedule over 24 hours (total written 1.00:11:37) is trusted: at 07:25 (26700 s in) the fourth item is on air"
+Assert-Equal $l0.filename "R_Bijo Pifori.mp4" "a schedule over 24 hours (total written 1.00:11:37) is trusted: at 07:25 (26700 s in) the fourth item is on air"
 Assert-Equal $l0.estimated $true "and it is still marked as an estimate"
-Assert-Equal (Get-InstaFileBlockNowPlaying -RootPath $fbLong -NowUtc (New-LocalNow "08.11.2026 00:00:03")).filename "C_Station.mp4" "and its first item is on air at 00:00:03"
+Assert-Equal (Get-InstaFileBlockNowPlaying -RootPath $fbLong -NowUtc (New-LocalNow "08.11.2026 00:00:03")).filename "C_Weceh Da.mp4" "and its first item is on air at 00:00:03"
 Assert-Equal (Get-InstaFileBlockNowPlaying -RootPath $fbLong -NowUtc (New-LocalNow "08.11.2026 03:00:00")).filename "R_COLIBEHO GIWUSO NABOSAHUZ Lokajo.mp4" "and at 03:00 (10800 s in) the third"
 $fbLongWrong = Join-Path $stateDir "FileBlock Over 24 Hours Wrong Day"
 New-FileBlockChannel $fbLongWrong $day8 $longItems "ON" "12:00 AM" -1 "1200AM" "Sunday,November08,2026" "Total duration: 2.00:11:37" | Out-Null

@@ -22,8 +22,15 @@ WORKFLOW = yaml.safe_load(TEXT)
 TRIGGERS = WORKFLOW.get("on", WORKFLOW.get(True))          # PyYAML reads the bare key `on` as the boolean True
 JOBS = WORKFLOW["jobs"]
 
+# The one condition every job carries: a push, a pull request to main and the button always; a pull request only when Dependabot opened it.
+RUN_CONDITION = "github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'"
+
 # Test files that CI does not run, and why. Everything else in ops/ named test_*.py must appear in the workflow.
-NOT_IN_CI = {}
+NOT_IN_CI = {
+    # Needs Windows PowerShell 5 and real Windows file handles (a file held open, a junction), about 15 to 20 seconds. It runs in the local gate (ops/run_all_tests.py) before every
+    # deploy; putting it in CI would add Windows minutes to a budget that is deliberately lean.
+    "test_audio_log_cleanup.py": "Windows file handles and PowerShell 5; runs in the local gate, not in CI, to save Windows minutes",
+}
 
 
 def steps(job):
@@ -92,6 +99,60 @@ class SafetyTests(unittest.TestCase):
                 self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
 
+class LeanCostTests(unittest.TestCase):
+    """CI starts only where nobody else is checking the change (2026-12-02). In November it ran 227 times, every push to every branch and pull request, which used about 2550 of the
+    2000 free minutes a month and made GitHub refuse to start jobs from the 19th. These rules keep that from coming back."""
+
+    @staticmethod
+    def condition(job):
+        text = str(JOBS[job].get("if", "")).strip()
+        match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", text)
+        return match.group(1) if match else text
+
+    def would_run(self, job, event_name, author):
+        """Works out whether the job's own condition lets it run for one event, so the test checks what the text DOES and not only what it says. The condition is read as clauses joined by ||,
+        each `name == 'text'` or `name != 'text'`; anything else (an &&, a function, an unknown name) fails loudly instead of being guessed at."""
+        values = {"github.event_name": event_name, "github.event.pull_request.user.login": author}
+        outcomes = []
+        for clause in self.condition(job).split("||"):
+            match = re.fullmatch(r"\s*(github\.[a-z_.]+)\s*(==|!=)\s*'([^']*)'\s*", clause)
+            self.assertIsNotNone(match, f"{job}: this test does not understand the clause {clause.strip()!r}")
+            name, operator, literal = match.groups()
+            self.assertIn(name, values, f"{job}: this test does not know {name}")
+            outcomes.append((values[name] == literal) == (operator == "=="))
+        return any(outcomes)
+
+    def test_a_run_starts_only_for_a_push_to_main_a_pull_request_to_main_and_the_button(self):
+        self.assertEqual(set(TRIGGERS), {"push", "pull_request", "workflow_dispatch"})          # no schedule, no other event
+        self.assertEqual(TRIGGERS["push"], {"branches": ["main"]})                                # a push to any other branch is covered by its pull request, or by nobody on purpose
+        self.assertEqual(TRIGGERS["pull_request"], {"branches": ["main"]})
+
+    def test_a_newer_push_cancels_the_run_before_it_on_the_same_ref(self):
+        self.assertIs(WORKFLOW["concurrency"]["cancel-in-progress"], True)
+        self.assertIn("github.ref", WORKFLOW["concurrency"]["group"])
+
+    def test_every_job_carries_exactly_the_run_condition(self):
+        for name in JOBS:
+            with self.subTest(job=name):
+                self.assertEqual(self.condition(name), RUN_CONDITION)
+
+    def test_the_condition_runs_for_a_push_the_button_and_dependabot_pull_requests_and_nothing_else(self):
+        for name in JOBS:
+            with self.subTest(job=name):
+                self.assertTrue(self.would_run(name, "push", "AbiolaArowolo"))
+                self.assertTrue(self.would_run(name, "workflow_dispatch", "AbiolaArowolo"))
+                self.assertTrue(self.would_run(name, "pull_request", "dependabot[bot]"))
+                self.assertFalse(self.would_run(name, "pull_request", "AbiolaArowolo"))
+                self.assertFalse(self.would_run(name, "pull_request", "dependabot"))               # a look-alike name is not Dependabot
+                self.assertFalse(self.would_run(name, "pull_request", "not-dependabot[bot]"))
+
+    def test_the_condition_names_the_pull_request_author_never_the_person_who_pushed(self):
+        """A relock commit that a person pushes onto a Dependabot branch changes who pushed but not who opened the pull request, and that is the state CI most needs to check."""
+        self.assertNotIn("github.actor", TEXT)
+        self.assertNotIn("github.triggering_actor", TEXT)
+        self.assertIn("github.event.pull_request.user.login", TEXT)
+
+    pass  # a test that needs an unpublished document was removed
 class CoverageTests(unittest.TestCase):
     def test_every_python_test_file_in_ops_runs_in_ci(self):
         for path in sorted(OPS.glob("test_*.py")):
@@ -172,6 +233,7 @@ class SecretsScanConfigTests(unittest.TestCase):
         import base64
         self.assertEqual(base64.b64decode("eyJhIjoiYWJjIn0="), b'{"a":"abc"}')          # the string really is a harmless placeholder
 
+    pass  # a test that needs an unpublished document was removed
     def test_the_two_private_key_look_alikes_in_history_are_made_up_and_no_file_holds_a_key_block_now(self):
         """Those two lines (commit 5544ed4, ops/test_staff_pcs.py, lines 98 and 100) were test strings for 'a private key is refused': a header, 24 to 32 base64 characters (the standard
         prefix every key starts with, not key material) and a footer. The file now builds such text from pieces, and this test keeps ANY file from holding a whole key block again, so the

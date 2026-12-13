@@ -1,7 +1,7 @@
 # File:         test_site_c_feed_panel.py
 # Purpose:      Tests of the "Site C feed" card on the dashboard page (core-listener/app/dashboard.py): it is a collapsible card that stays hidden until the listener sends data for
 #               it, shows the state in words (never by colour alone), opens by itself when a stream goes critical but never closes what the viewer opened, is built from text only,
-#               groups the streams as Main (:5005) and Backup (:5004) with their UDP addresses, draws the last ten minutes live, is violet so it stands apart, makes the page siren
+#               groups the streams as Main (:5005) and Backup (:5004) with their UDP addresses, draws the last ten minutes live, has its own deep orange so it stands apart, makes the page siren
 #               sound on a critical stream, and writes no machine address into the page itself (the addresses arrive as data).
 # Inputs:       None (the page is rendered with a fake token).
 # Outputs:      Printed unittest results; exit code 1 if anything fails.
@@ -54,10 +54,10 @@ class CardMarkupTests(unittest.TestCase):
         self.assertIn('id="vz-body"', block)
 
     def test_the_card_is_named_site_c_zixi_feed(self):
-        """The owner's name for it (2026-11-08): "Site C ZIXI Feed"."""
+        """The owner's name for it (2026-11-08): "Zixi Feed"."""
         block = PAGE[PAGE.index('id="vz-panel"'):]
         block = block[:block.index("</details>")]
-        self.assertIn('<span class="eyebrow">Site C ZIXI Feed</span>', block)
+        self.assertIn('<span class="eyebrow">Zixi Feed</span>', block)
         self.assertNotIn(">Site C feed<", PAGE)
 
     def test_the_card_sits_between_the_overview_and_the_playout_tiles(self):
@@ -125,7 +125,18 @@ process.stdin.on('end', () => {
   process.stdout.write(JSON.stringify(results));
 });
 """
-PURE_NAMES = ("vzCritical", "vzLabel", "vzWhere", "vzOrder", "vzHeadline", "vzWindowLabel", "vzWindow", "vzRange", "vzPlace", "vzAgeText", "vzAlarmLines", "vzBannerTitle", "vzFineWindow", "vzChartPoints", "vzSplit", "vzDots")
+PURE_NAMES = ("vzCritical", "vzLabel", "vzWhere", "vzOrder", "vzHeadline", "vzWindowLabel", "vzButtonLabel", "vzStats", "vzWindow", "vzRange", "vzPlace", "vzAgeText", "vzAlarmLines", "vzBannerTitle", "vzFineWindow", "vzChartPoints", "vzSplit", "vzDots")
+
+
+def node_run(program, calls):
+    """Runs `program` (a little fake page plus the card's real function) in Node and returns the value of each expression in `calls`. A missing Node is a FAILURE."""
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("Node is not installed: the card cannot be run, which is a failure and not a skip")
+    done = subprocess.run([node, "-e", RUNNER], input=json.dumps({"code": program, "calls": calls}), capture_output=True, text=True, timeout=30, encoding="utf-8")
+    if done.returncode != 0:
+        raise AssertionError("node failed: " + done.stderr[-800:])
+    return json.loads(done.stdout)
 
 
 def pure_functions():
@@ -306,10 +317,16 @@ class LiveChartTests(unittest.TestCase):
         self.assertIn("vzPlace(points, now, vzWindowSeconds, range, width, height)", body)
         self.assertIn("vzRange(points, expected, floor)", body)
 
-    def test_the_chart_says_what_scale_it_shows_so_the_zoom_cannot_mislead(self):
+    def test_there_is_no_text_under_the_chart_but_the_picture_carries_its_numbers_for_a_screen_reader(self):
         body = function_body("vzLive")
-        self.assertIn('"Scale "', body)
-        self.assertIn("Mbit/s", body)
+        for removed in ('"Scale "', "Dashed line", "Faint line", "a reading every second", "a dot every ", "The newest reading is ", "vz-stats", "Live, last 60 s"):
+            self.assertNotIn(removed, body, removed)                       # he did not want the scale caption or the live statistics line (2026-11-16)
+        self.assertIn('svg.setAttribute("aria-label"', body)
+        self.assertIn("lowest ", body)
+        self.assertIn("highest ", body)
+        self.assertIn("average ", body)
+        css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
+        self.assertNotIn(".vz-stats", css)
 
     def test_the_alarm_and_usual_lines_are_drawn_only_when_they_are_inside_the_scale(self):
         body = function_body("vzLive")
@@ -319,9 +336,9 @@ class LiveChartTests(unittest.TestCase):
     def test_a_chart_with_no_readings_says_it_is_still_collecting(self):
         self.assertIn("Collecting readings", function_body("vzLive"))
 
-    def test_the_window_can_be_chosen_two_five_or_ten_minutes_and_is_remembered(self):
-        self.assertRegex(PAGE, r"var vzWindowChoices = \[120, 300, 600\];")
-        self.assertRegex(PAGE, r"var vzWindowSeconds = 300;")
+    def test_the_view_can_be_chosen_live_or_two_five_or_ten_minutes_and_is_remembered(self):
+        self.assertRegex(PAGE, r"var vzWindowChoices = \[60, 120, 300, 600\];")
+        self.assertRegex(PAGE, r"var vzWindowSeconds = 60;")           # LIVE is what a viewer sees first (his request, 2026-11-16)
         body = function_body("vzSetWindow")
         self.assertIn("vzWindowSeconds = ", body)
         self.assertIn("renderSiteC(uiState.lastData.site_c_feed)", body)
@@ -333,6 +350,68 @@ class LiveChartTests(unittest.TestCase):
         self.assertIn("vzSetWindow(", tools)
         self.assertIn("vzBuildTools()", function_body("renderSiteC"))
         self.assertRegex(PAGE, r'<div id="vz-tools" class="vz-tools"></div>')
+
+    def test_the_first_button_is_called_live_and_the_others_by_their_length(self):
+        self.assertEqual(node_eval(["vzButtonLabel(60)", "vzButtonLabel(120)", "vzButtonLabel(300)", "vzButtonLabel(600)"]), ["Live", "2 min", "5 min", "10 min"])
+
+    def test_the_live_line_adds_up_the_readings_in_the_window(self):
+        points = [{"ms": 1000, "mbit": 5.0}, {"ms": 2000, "mbit": 4.0}, {"ms": 3000, "mbit": 6.0}]
+        found, none, junk = node_eval([f"vzStats({json.dumps(points)})", "vzStats([])", 'vzStats([{"ms": 1, "mbit": null}, {"ms": 2, "mbit": "x"}, null])'])
+        self.assertEqual((found["count"], found["newest"], found["low"], found["high"], found["average"], found["newestMs"]), (3, 6.0, 4.0, 6.0, 5.0, 3000))
+        self.assertIsNone(none)
+        self.assertIsNone(junk)                                   # a reading that is not a real number is never counted, never turned into zero
+
+    def test_the_newest_reading_is_the_latest_in_time_not_the_last_in_the_list(self):
+        points = [{"ms": 3000, "mbit": 7.0}, {"ms": 1000, "mbit": 5.0}]
+        self.assertEqual(node_eval([f"vzStats({json.dumps(points)})"])[0]["newest"], 7.0)
+
+    def test_the_only_line_of_text_under_a_chart_is_the_collecting_notice_when_there_is_nothing_to_draw(self):
+        body = function_body("vzLive")
+        self.assertEqual(body.count("vz-chart-note"), 1)
+        self.assertIn("if (!places.length)", body)
+        self.assertIn("Collecting readings", body)
+
+    def test_the_live_chart_is_redrawn_every_second_and_only_in_the_live_view(self):
+        self.assertIn("vzTickCharts();", function_body("tickLive"))
+        self.assertIn("vzWindowSeconds > 60", function_body("vzTickCharts"))
+        program = r"""
+var vzWindowSeconds = 60, vzLastBlock = {streams: [{stream: "5005"}, {stream: "5004"}]}, drawn = [];
+function vzLive(s, block) { drawn.push(s.stream); return {fresh: s.stream}; }
+function Holder(stream) { this.stream = stream; this.parentNode = {replaced: [], replaceChild: function (a, b) { this.replaced.push(a.fresh + ">" + b.stream); }}; }
+Holder.prototype.getAttribute = function (name) { return name === "data-stream" ? this.stream : null; };
+var holders = [new Holder("5005"), new Holder("5004"), new Holder("9999")];
+var document = {querySelectorAll: function () { return holders; }};
+""" + function_source("vzTickCharts") + r"""
+vzTickCharts();
+var live = drawn.slice();
+drawn = []; vzWindowSeconds = 300; vzTickCharts();
+var longer = drawn.slice();
+drawn = []; vzWindowSeconds = 60; vzLastBlock = null; vzTickCharts();
+var none = drawn.slice();
+"""
+        live, longer, none, replaced = node_run(program, ["live", "longer", "none", "holders.map(function (h) { return h.parentNode.replaced.length; })"])
+        self.assertEqual(live, ["5005", "5004"])                  # each chart replaced by its own stream's; a holder of an unknown stream is left alone
+        self.assertEqual(longer, [])                              # the 2, 5 and 10 minute views move only when a report arrives
+        self.assertEqual(none, [])
+        self.assertEqual(replaced, [1, 1, 0])
+
+    def test_the_header_says_only_the_feeds_name_and_keeps_the_status_words_for_screen_readers(self):
+        css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
+        self.assertRegex(css, r"\.vz-headline \{ position:absolute; width:1px; height:1px;[^}]*clip:rect\(0 0 0 0\)")          # visually hidden, still announced
+        self.assertIn('<span class="eyebrow">Zixi Feed</span><span id="vz-headline" class="vz-headline" role="status">', PAGE)
+        self.assertIn("spoken.textContent !== said", function_body("renderSiteC"))                                              # not re-announced on every frame
+
+    def test_the_header_is_a_solid_band_with_a_chevron_and_turns_red_in_alarm(self):
+        css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
+        self.assertRegex(css, r"\.vz-summary \{[^}]*background:linear-gradient\(180deg, rgba\(var\(--feed-rgb\),\.42\), rgba\(var\(--feed-rgb\),\.2\)\), var\(--surface\)")     # a translucent orange bar, like the matrix tile's red (his request, 2026-11-17)
+        self.assertNotRegex(css, r"\.vz-summary \{[^}]*background:var\(--feed\)")                          # no longer the solid deep orange
+        self.assertIn(".vz-summary::after", css)
+        self.assertIn(".vz.vz-critical > .vz-summary { background:var(--red); color:var(--bg); }", css)
+
+    def test_the_view_buttons_do_not_touch_the_header_band(self):
+        css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
+        self.assertRegex(css, r"\.vz-tools \{[^}]*padding:(1[2-9]|[2-9][0-9])px ")           # he saw the words touching the bar (2026-11-16): the row keeps at least 12 px above it
+        self.assertRegex(css, r"\.vz-body \{[^}]*padding:([4-9]|[1-9][0-9])px ")             # and the stream tiles keep their own gap under the buttons
 
     def test_the_window_buttons_are_built_once_so_a_click_is_never_lost_to_a_redraw(self):
         self.assertNotIn("vz-win", function_body("renderSiteC"))
@@ -367,7 +446,7 @@ class LiveChartTests(unittest.TestCase):
 
 class AlarmIndicationTests(unittest.TestCase):
     """2026-11-08, the owner's words: when the encoder stops, or the bit rate gets very low, "we get a red alert and it blows [the] siren to the dashboard like all the other
-    6 playouts and it indicates the Site C ZIXI Feed". The siren is covered above; here the top banner and the incident feed say it too, in the Site C ZIXI Feed's name."""
+    6 playouts and it indicates the Zixi Feed". The siren is covered above; here the top banner and the incident feed say it too, in the Zixi Feed's name."""
 
     def lines(self, block):
         return node_eval([f"vzAlarmLines({json.dumps(block)})"])[0]
@@ -375,18 +454,18 @@ class AlarmIndicationTests(unittest.TestCase):
     def test_a_critical_stream_becomes_a_line_that_names_the_feed_the_stream_and_the_cause(self):
         block = {"streams": [stream("critical", "backup", "5004", cause="Stream lost: no packets for 40 s", alarm={"since": "2026-11-08T12:00:00+00:00"})]}
         self.assertEqual(self.lines(block), [{
-            "short": "Site C ZIXI Feed: Backup stream udp://@224.1.1.1:5004 LOST",
-            "text": "Site C ZIXI Feed: Backup stream udp://@224.1.1.1:5004 LOST - Stream lost: no packets for 40 s",
+            "short": "Zixi Feed: Backup stream udp://@224.1.1.1:5004 LOST",
+            "text": "Zixi Feed: Backup stream udp://@224.1.1.1:5004 LOST - Stream lost: no packets for 40 s",
             "since": "2026-11-08T12:00:00+00:00"}])
 
     def test_a_low_bit_rate_stream_reads_the_same_way_with_its_own_word(self):
         block = {"streams": [dict(stream("critical", "main", "5005", cause="Under 1 Mbit/s for 2 min 5 s"), word="BELOW 1 MBIT/S")]}
-        self.assertEqual(self.lines(block)[0]["text"], "Site C ZIXI Feed: Main stream udp://@224.1.1.1:5005 BELOW 1 MBIT/S - Under 1 Mbit/s for 2 min 5 s")
+        self.assertEqual(self.lines(block)[0]["text"], "Zixi Feed: Main stream udp://@224.1.1.1:5005 BELOW 1 MBIT/S - Under 1 Mbit/s for 2 min 5 s")
 
     def test_only_critical_streams_make_lines_and_main_comes_first(self):
         block = {"streams": [stream("critical", "backup", "5004"), stream("ok", None, "1"), stream("warning", None, "2"), stream("critical", "main", "5005")]}
         self.assertEqual([line["short"] for line in self.lines(block)],
-                         ["Site C ZIXI Feed: Main stream udp://@224.1.1.1:5005 LOST", "Site C ZIXI Feed: Backup stream udp://@224.1.1.1:5004 LOST"])
+                         ["Zixi Feed: Main stream udp://@224.1.1.1:5005 LOST", "Zixi Feed: Backup stream udp://@224.1.1.1:5004 LOST"])
 
     def test_no_block_or_no_critical_stream_gives_no_lines(self):
         for block in (None, {}, {"streams": "x"}, {"streams": [stream("ok", "main")]}, {"streams": [stream("warning", "main")]}, {"streams": [stream("no_data", "main")]}):
@@ -395,12 +474,12 @@ class AlarmIndicationTests(unittest.TestCase):
 
     def test_a_line_without_a_cause_or_an_alarm_time_is_still_complete(self):
         line = self.lines({"streams": [stream("critical", "main", "5005")]})[0]
-        self.assertEqual((line["text"], line["since"]), ("Site C ZIXI Feed: Main stream udp://@224.1.1.1:5005 LOST", None))
+        self.assertEqual((line["text"], line["since"]), ("Zixi Feed: Main stream udp://@224.1.1.1:5005 LOST", None))
 
     def test_the_banner_title_counts_playouts_and_names_the_site_c_zixi_feed(self):
-        cases = [((2, 0), "2 endpoints in critical alarm"), ((1, 0), "1 endpoint in critical alarm"), ((0, 1), "Site C ZIXI Feed in critical alarm"),
-                 ((0, 2), "Site C ZIXI Feed in critical alarm"), ((1, 1), "1 endpoint and the Site C ZIXI Feed in critical alarm"),
-                 ((3, 2), "3 endpoints and the Site C ZIXI Feed in critical alarm")]
+        cases = [((2, 0), "2 endpoints in critical alarm"), ((1, 0), "1 endpoint in critical alarm"), ((0, 1), "Zixi Feed in critical alarm"),
+                 ((0, 2), "Zixi Feed in critical alarm"), ((1, 1), "1 endpoint and the Zixi Feed in critical alarm"),
+                 ((3, 2), "3 endpoints and the Zixi Feed in critical alarm")]
         titles = node_eval([f"vzBannerTitle({playouts}, {streams})" for (playouts, streams), _ in cases])
         self.assertEqual(titles, [expected for _, expected in cases])
 
@@ -460,30 +539,63 @@ class ColourTests(unittest.TestCase):
         self.assertIsNotNone(match, "the page tokens must define --" + name)
         return match.group(1)
 
-    def test_violet_is_a_page_token_with_its_rgb_twin_for_tints(self):
-        self.assertRegex(PAGE, r"--violet-rgb:\d{1,3},\d{1,3},\d{1,3};")
-        self.token("violet")
+    @staticmethod
+    def hls(hex_colour):
+        import colorsys
+        red, green, blue = (int(hex_colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        hue, light, _sat = colorsys.rgb_to_hls(red, green, blue)
+        return hue * 360, light
 
-    def test_the_violet_is_far_in_hue_from_every_other_accent_on_the_page(self):
-        violet = self.hue(self.token("violet"))
+    def contrast(self, one, other):
+        light, dark = sorted((self.luminance(one), self.luminance(other)), reverse=True)
+        return (light + 0.05) / (dark + 0.05)
+
+    def test_the_feed_colour_is_a_page_token_with_its_rgb_twin_and_a_light_ink_for_text(self):
+        self.assertRegex(PAGE, r"--feed-rgb:\d{1,3},\d{1,3},\d{1,3};")
+        self.token("feed")
+        self.token("feed-ink")
+        self.assertNotIn("--violet", PAGE)                        # he found the violet out of place (2026-11-16): it is gone, not just unused
+
+    def test_the_feed_colour_is_a_deep_orange(self):
+        hue, light = self.hls(self.token("feed"))
+        self.assertTrue(10 <= hue <= 32, hue)                     # orange, not red and not yellow
+        self.assertLess(light, 0.45)                              # deep: darker than every status colour on the page
+
+    def test_the_feed_colour_cannot_be_taken_for_a_status_colour(self):
+        feed_hue, feed_light = self.hls(self.token("feed"))
         for other in ("blue", "green", "yellow", "orange", "red"):
-            distance = abs(violet - self.hue(self.token(other)))
-            distance = min(distance, 360 - distance)
-            self.assertGreaterEqual(distance, 40, "violet is too close to " + other)
+            hue, light = self.hls(self.token(other))
+            near = min(abs(feed_hue - hue), 360 - abs(feed_hue - hue)) < 40
+            if near:
+                self.assertGreaterEqual(light - feed_light, 0.15, "the feed orange is too like " + other)     # a close hue must differ clearly in depth
 
-    def test_violet_text_is_readable_on_the_card_surface(self):
-        light, dark = sorted((self.luminance(self.token("violet")), self.luminance(self.token("surface"))), reverse=True)
-        self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5)
+    def test_the_header_text_is_readable_on_the_band_and_the_card_text_on_the_surface(self):
+        self.assertGreaterEqual(self.contrast(self.token("text"), self.token("feed")), 4.5)             # white-ish title on the deep orange band
+        self.assertGreaterEqual(self.contrast(self.token("feed-ink"), self.token("surface")), 4.5)      # stream names and chart lines on the dark card
 
-    def test_the_card_border_header_and_tiles_use_violet_and_nothing_hard_coded(self):
+    def test_the_critical_band_stays_readable_in_red(self):
+        self.assertGreaterEqual(self.contrast(self.token("bg"), self.token("red")), 4.5)                # dark title on the red alarm band
+
+    def test_the_card_border_header_and_tiles_use_the_feed_tokens_and_nothing_hard_coded(self):
         css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
-        self.assertIn("var(--violet)", css)
-        self.assertIn("var(--violet-rgb)", css)
+        self.assertIn("var(--feed)", css)
+        self.assertIn("var(--feed-rgb)", css)
+        self.assertIn("var(--feed-ink)", css)
         self.assertNotRegex(css, r"#[0-9a-fA-F]{3,6}\b")
 
-    def test_nothing_outside_the_card_uses_violet(self):
+    def test_nothing_outside_the_card_uses_the_feed_colour(self):
         outside = PAGE.replace(PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")], "")
-        self.assertEqual(len(re.findall(r"var\(--violet(?:-rgb)?\)", outside)), 0)
+        outside = outside.replace(outside[outside.index("/* zixi-card */"):outside.index("/* end zixi-card */")], "")          # the Zixi Feed's own parts are the card's too
+        outside = outside.replace(outside[outside.index("/* encoders-card */"):outside.index("/* end encoders-card */")], "")      # the Encoders card is the one other place: his request of 2026-11-17, "the same deep orange as the Site C"
+        outside = outside.replace(outside[outside.index("/* feed-glass */"):outside.index("/* end feed-glass */")], "")          # the liquid-glass tint of those same three cards (glass.py), nothing else
+        self.assertEqual(len(re.findall(r"var\(--feed(?:-rgb|-ink)?\)", outside)), 0)
+
+    def test_the_closed_card_has_no_neon_glow_only_an_alarm_does(self):
+        css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
+        card = re.search(r"[\r\n]\.vz \{[^}]*\}", css).group(0)
+        self.assertNotIn("box-shadow", card)                      # a calm frame (he said the bright violet looked out of place and unprofessional)
+        self.assertIn(".vz.vz-critical { border-color:rgba(var(--red-rgb)", css)
+        self.assertIn("box-shadow:0 0 0 1px rgba(var(--red-rgb)", css)
 
     def test_the_status_words_keep_green_yellow_and_red_so_an_alarm_still_looks_like_one(self):
         css = PAGE[PAGE.index("/* site_c-feed */"):PAGE.index("/* end site_c-feed */")]
@@ -601,8 +713,6 @@ class FineChartTests(unittest.TestCase):
         self.assertIn("vzChartPoints(s, now, vzWindowSeconds)", body)
         self.assertIn("vzSplit(places, 6000)", body)
         self.assertIn("vzDots(places, pieces, chart.fine)", body)
-        self.assertIn("a reading every second", body)
-        self.assertIn("a dot every ", body)                      # the ten-second fallback still says what its dots are
         self.assertNotIn("innerHTML", body)
 
     def test_the_fine_fallback_functions_build_nothing_in_the_page(self):

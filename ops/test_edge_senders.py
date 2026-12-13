@@ -17,6 +17,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 MAIN = REPO / "edge" / "main" / "insta_heartbeat_sender.ps1"
 BACKUP = REPO / "edge" / "backup-server" / "admax_heartbeat_sender.ps1"
+PROBE = REPO / "edge" / "main" / "insta_player_probe.ps1"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
@@ -66,8 +67,11 @@ class SharedActivityCodeTests(unittest.TestCase):
                 self.assertEqual(text.count(call), 1)
                 self.assertLess(text.index("$sent = Send-Heartbeat -Urls"), text.index(call), "Core is posted to first, the copy second")
                 loop = text.split("function Start-HeartbeatLoop")[1]
-                self.assertLess(loop.index("try {"), loop.index(call), "the copy is inside the loop's try block")
-                self.assertLess(loop.index(call), loop.index("catch {"))
+                before = loop[:loop.index(call)]
+                # The loop's own try is the only one still open at the copy: a smaller try/catch of its own (the encoder reader's, 2026-11-17) is closed before it, so the first "catch {" is no
+                # longer the loop's. Counting the openings against the closings says the same thing as before: the copy is inside the loop's try, and its handler comes after.
+                self.assertEqual(before.count("try {"), before.count("catch {") + 1, "the copy is inside the loop's try block")
+                self.assertIn("catch {", loop[loop.index(call):])
                 self.assertNotRegex(text, r"Invoke-RestMethod[^\r\n]*StandbyListenerUrl", "the copy never uses the call that blocks")
 
     def test_both_senders_use_tailscale_first_and_the_lan_only_as_the_fallback(self):
@@ -280,10 +284,96 @@ class PowerShellTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ALL PASSED", result.stdout)
 
+    def test_the_helper_file_is_judged_against_the_real_clock_not_the_start_of_the_cycle(self):
+        """Found live 2026-11-19: the cycle's start time was used, the helper's file (rewritten every 2 s) was newer than it by the time it was read, looked like a file from the future, and was
+        rejected, so MAIN-USA kept the old estimate. A read-only trace on MAIN showed it."""
+        text = MAIN.read_text(encoding="utf-8")
+        self.assertIn("Read-PlayerProbeState -Path $PlayerStatePath -NowUtc ([datetime]::UtcNow)", text)
+        self.assertNotIn("Read-PlayerProbeState -Path $PlayerStatePath -NowUtc $NowUtc", text)
+
+    def test_player_probe_script_parses(self):
+        result = self.run_ps(
+            "-Command",
+            f"$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{PROBE}', [ref]$null, [ref]$e); "
+            "if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_player_now_playing_logic(self):
+        """The sender's use of the player helper's file: with that file unusable the answer is identical to the one without a helper (the alarm path must not change)."""
+        result = self.run_ps("-File", str(REPO / "edge" / "tests" / "Test-PlayerNowPlaying.ps1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ALL PASSED", result.stdout)
+
+    def test_player_probe_helper_logic(self):
+        """The read-only helper on MAIN: its decisions, the real open-file read and the helper run end to end against a stand-in player."""
+        result = self.run_ps("-File", str(REPO / "edge" / "tests" / "Test-PlayerProbe.ps1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ALL PASSED", result.stdout)
+
     def test_backup_sender_logic(self):
         result = self.run_ps("-File", str(REPO / "edge" / "tests" / "Test-BackupSender.ps1"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ALL PASSED", result.stdout)
+
+    pass  # a test that needs an unpublished document was removed
+    pass  # a test that needs an unpublished document was removed
+class MainInsta52LoopTests(unittest.TestCase):
+    """How the loop uses the Insta 5.2.0 path (installed on MAIN 2026-12-07). Edge/tests/Test-Insta52.ps1 tests the path itself."""
+
+    def loop(self) -> str:
+        return MAIN.read_text(encoding="utf-8").split("function Start-HeartbeatLoop", 1)[1]
+
+    def test_the_5_2_signature_is_taken_before_the_state_is_read(self):
+        loop = self.loop()
+        self.assertLess(loop.index("$signature = Get-Insta52IndexSignature"), loop.index("Get-Insta52Instances -ProcessCount"))
+
+    def test_the_old_path_is_kept_for_a_return_to_the_old_insta(self):
+        loop = self.loop()
+        self.assertIn("Test-Insta52Mode -NewCount $insta52Count -OldCount $oldInstaCount", loop)
+        self.assertIn("else { $found = Get-InstaInstances -Bindings $bindings -NowUtc $nowUtc }", loop)
+
+    def test_only_usa_and_caribbean_are_ever_read_insta_3_and_4_never_give_readings(self):
+        text = MAIN.read_text(encoding="utf-8")
+        self.assertIn('$Insta52Channels = [ordered]@{ usa = "Playout1"; caribbean = "Playout2" }', text)
+        self.assertNotIn("Playout3", text.split("#region insta52", 1)[1].split("#endregion insta52", 1)[0])
+        self.assertNotIn("Playout4", text.split("#region insta52", 1)[1].split("#endregion insta52", 1)[0])
+
+    def test_standstill_events_follow_an_accepted_heartbeat_and_cannot_break_the_loop(self):
+        loop = self.loop()
+        self.assertLess(loop.index("Initialize-Insta52Events -Path"), loop.index("while ($true) {"), "what the last run left open is read before the first cycle")
+        events = loop.index("Invoke-Insta52Events -Verdicts $found.verdicts")
+        self.assertGreater(events, loop.index("$sent = Send-Heartbeat"), "events are sent after the heartbeat, never before it")
+        guard = loop[loop.rindex("if (", 0, events):events]
+        for needle in ("$sent.ok", "$use52", "$StandstillEvents"):
+            self.assertIn(needle, guard, f"the events are guarded by {needle}")
+
+    def test_standstill_events_never_turn_the_5_2_path_into_a_held_alarm(self):
+        text = MAIN.read_text(encoding="utf-8")
+        block = text.split("function Get-ActivityMonitorBlock", 1)[1].split("function ", 1)[0]
+        self.assertIn("if ($Use52) { return $null }", block, "still no activity_monitor on the 5.2 path, so a red from an event clears when the event closes")
+
+    def test_the_standstill_code_does_not_touch_insta_3_or_4_or_write_anywhere_but_its_own_state(self):
+        region = MAIN.read_text(encoding="utf-8").split("#region insta52-standstill", 1)[1].split("#endregion insta52-standstill", 1)[0]
+        self.assertNotIn("Playout3", region)
+        self.assertNotIn("Playout4", region)
+        writes = [line for line in region.splitlines() if "WriteAllText" in line or "Set-Content" in line or "Out-File" in line or "Remove-Item" in line or "Add-Content" in line]
+        self.assertEqual(len(writes), 1, "the only file written is the sender's own open-events file: " + repr(writes))
+        saver = region.split("function Save-Insta52OpenState", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn(writes[0], saver)
+        self.assertIn("insta52-open-events.json", MAIN.read_text(encoding="utf-8").split("function Start-HeartbeatLoop", 1)[1])
+
+    def test_the_5_2_path_never_confirms_a_freeze_alarm_before_the_supervised_pause_test(self):
+        region = MAIN.read_text(encoding="utf-8").split("#region insta52", 1)[1].split("#endregion insta52", 1)[0]
+        self.assertIn("advance_alarm_confirmed = $false", region)
+        self.assertNotIn("advance_alarm_confirmed = $true", region)
+        self.assertNotIn('"advance_alarm_confirmed"] = $true', region)
+
+    def test_the_5_2_path_only_reads_insta_files_with_sharing_allowed(self):
+        region = MAIN.read_text(encoding="utf-8").split("#region insta52", 1)[1].split("#endregion insta52", 1)[0]
+        self.assertIn("[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete", region)
+        for writer in ("WriteAllText", "Set-Content", "Out-File", "Add-Content", "Remove-Item", "Move-Item"):
+            self.assertNotIn(writer, region, f"the 5.2 path must never write to Insta's folders ({writer})")
 
 
 if __name__ == "__main__":

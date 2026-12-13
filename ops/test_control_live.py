@@ -161,7 +161,9 @@ def main():
     check("the right name and password get a signed HttpOnly SameSite=Strict cookie", code == 200 and "HttpOnly" in cookie and "SameSite=Strict" in cookie and password not in cookie + text, str(code))
     session = {"Cookie": cookie.split(";")[0]}
     press = {**session, "Sec-Fetch-Site": "same-origin"}
-    check("the dashboard carries a small Sign in link for everyone", 'href="/control/login"' in call(login_base, "GET", "/")[1] and ">Sign in</a>" in call(login_base, "GET", "/")[1])
+    visitor_page = call(login_base, "GET", "/")[1]
+    check("the dashboard carries a quiet Support link at its foot for everyone, and no plain Sign in button (his request, 2026-11-17)",
+          'href="/control/login"' in visitor_page and ">Support</a>" in visitor_page and ">Sign in</a>" not in visitor_page)
     check("and once signed in it becomes the Control panel link", 'href="/control/panel"' in call(login_base, "GET", "/", session)[1])
     code, text, headers = call_raw(login_base, "GET", "/control/panel")
     check("the panel page sends a visitor without a session to the sign-in", code == 302 and headers.get("location") == "/control/login", str(code))

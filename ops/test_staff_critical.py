@@ -262,9 +262,13 @@ class AutoAssignWiringTests(CriticalWiring):
         self.alarm()
         fid = self.the_failure()["fid"]
         cookie = self.staff_cookie("ada")
-        done = self.act(cookie, {"action": "done", "fid": fid, "note": "Restarted the player; it was hung"})
+        refused = self.act(cookie, {"action": "done", "fid": fid, "note": "Restarted the player; it was hung"})          # the form's two choices are required of a staff person
+        self.assertEqual(refused.status_code, 400)
+        self.assertIsNone(self.failures()[fid]["done"])
+        done = self.act(cookie, {"action": "done", "fid": fid, "note": "Restarted the player; it was hung", "cause": "player_stopped", "fix": "restarted_player"})
         self.assertEqual(done.status_code, 200, done.content)
         self.assertEqual(self.failures()[fid]["done"]["note"], "Restarted the player; it was hung")
+        self.assertEqual((self.failures()[fid]["done"]["cause"], self.failures()[fid]["done"]["fix"]), ("player_stopped", "restarted_player"))
         self.alarm("SITE-A", "Off Air")
         other = [f for f in self.failures().values() if f["studio"] == "SITE-A"][0]["fid"]
         self.assertEqual(self.panel({"action": "unassign", "fid": other, "username": "ada"}).status_code, 200)
@@ -565,7 +569,7 @@ class AnyRedAlarmTests(CriticalWiring):
         self.start_quietly("bob")
         run(listener._site_c_alarm(dict(self.SITE_C_LOST)))
         failure = self.the_failure()
-        self.assertEqual((failure["studio"], failure["display"], failure["people"]), ("SITE_C-5004", "Site C ZIXI Feed backup stream (UDP 5004)", ["ada", "bob"]))
+        self.assertEqual((failure["studio"], failure["display"], failure["people"]), ("SITE_C-5004", "Zixi Feed backup stream (UDP 5004)", ["ada", "bob"]))
         self.assertEqual([m for m in tsw.tcw.FakeSmtp.sent if "NOBODY ON SHIFT" in readable(m[1])], [])
 
     def test_a_lost_site_c_stream_with_nobody_on_shift_sends_the_nobody_notice_once(self):
@@ -622,7 +626,7 @@ def failure(**kw):
 
 
 STAFF_PAGE = staff_pages.staff_page()
-STAFF_RULE_NAMES = ("stopped", "activeFailures", "wantsSiren", "alarmLines", "idleDue", "staleDue", "titleFor", "readDrafts", "writeDrafts")
+STAFF_RULE_NAMES = ("stopped", "activeFailures", "wantsSiren", "alarmLines", "idleDue", "staleDue", "titleFor", "readDrafts", "writeDrafts", "packChoice", "unpackChoice", "resolveProblem")
 
 
 def staff_rules():
@@ -701,6 +705,39 @@ class StaffPageRuleTests(unittest.TestCase):
         self.assertEqual((out[4], out[5]), ({}, {}))
         self.assertEqual(json.loads(out[6]), {"f1": "hello"})                    # an empty note is not worth keeping
         self.assertEqual(out[7], "no throw")
+
+    CHOICES = ('[{key: "network", label: "Network"}, {key: "other", label: "Other"}]', '[{key: "restarted_player", label: "Restarted"}, {key: "other", label: "Other"}]')
+
+    def test_the_two_choices_are_kept_as_one_short_text_and_come_back_only_when_they_are_still_on_the_lists(self):
+        causes, fixes = self.CHOICES
+        calls = ['packChoice("network", "restarted_player")', 'packChoice("network", "")', 'packChoice("", "restarted_player")', 'packChoice("", "")',
+                 f'unpackChoice("network/restarted_player", {causes}, {fixes})', f'unpackChoice("network/", {causes}, {fixes})', f'unpackChoice("/restarted_player", {causes}, {fixes})',
+                 f'unpackChoice("made_up/restarted_player", {causes}, {fixes})', f'unpackChoice("network/made_up", {causes}, {fixes})', f'unpackChoice("", {causes}, {fixes})',
+                 f'unpackChoice(undefined, {causes}, {fixes})', f'unpackChoice(5, {causes}, {fixes})']
+        out = self.check_all(calls)
+        self.assertEqual(out[:4], ["network/restarted_player", "network/", "/restarted_player", ""])                  # nothing chosen is nothing kept
+        self.assertEqual(out[4], {"cause": "network", "fix": "restarted_player"})
+        self.assertEqual(out[5], {"cause": "network", "fix": ""})
+        self.assertEqual(out[6], {"cause": "", "fix": "restarted_player"})
+        self.assertEqual(out[7], {"cause": "", "fix": "restarted_player"})                                           # a key no longer offered is dropped, the other stays
+        self.assertEqual(out[8], {"cause": "network", "fix": ""})
+        for index in (9, 10, 11):
+            self.assertEqual(out[index], {"cause": "", "fix": ""}, index)
+
+    def test_the_form_asks_for_the_missing_choice_first_then_for_the_details_when_other_is_chosen(self):
+        calls = ['resolveProblem("", "", "")', 'resolveProblem("network", "", "")', 'resolveProblem("", "restarted_player", "x")', 'resolveProblem("network", "restarted_player", "")',
+                 'resolveProblem("other", "restarted_player", "")', 'resolveProblem("other", "restarted_player", "   ")', 'resolveProblem("network", "other", "")',
+                 'resolveProblem("other", "other", "a cable was kicked")', 'resolveProblem("network", "restarted_player", "any note")']
+        out = self.check_all(calls)
+        self.assertEqual(out[0], "Choose what the cause was.")
+        self.assertEqual(out[1], "Choose what you did.")
+        self.assertEqual(out[2], "Choose what the cause was.")
+        self.assertEqual(out[3], "")
+        self.assertEqual((out[4], out[5], out[6]), ("You chose Other: write what happened in the details.",) * 3)
+        self.assertEqual((out[7], out[8]), ("", ""))
+
+    def check_all(self, calls):
+        return node_eval(staff_rules(), calls)
 
 
 class StaffPageWiringTests(unittest.TestCase):
@@ -859,11 +896,12 @@ var document = {
   querySelector: function () { return null; },
   addEventListener: function (name, fn) { (__listeners[name] = __listeners[name] || []).push(fn); }
 };
-var window = {sessionStorage: {getItem: function (k) { return k in __data ? __data[k] : null; }, setItem: function (k, v) { __data[k] = String(v); }}, AudioContext: __AUDIO__};
+var window = {sessionStorage: {getItem: function (k) { return k in __data ? __data[k] : null; }, setItem: function (k, v) { __data[k] = String(v); }}, AudioContext: __AUDIO__,
+  addEventListener: function () {}, localStorage: {getItem: function () { return null; }, setItem: function () {}}};          // the control page's idle log-out listens on the window and keeps its last touch in localStorage
 var performance = {now: function () { return __now; }};
 var location = {replace: function (u) { __replaced.push(u); }};
 var setInterval = function (fn, ms) { __intervals.push({fn: fn, ms: ms}); return __intervals.length; };
-var fetch = function (path) { return new Promise(function (resolve, reject) { __pending.push({path: path, resolve: resolve, reject: reject}); }); };
+var fetch = function (path, options) { return new Promise(function (resolve, reject) { __pending.push({path: path, options: options, resolve: resolve, reject: reject}); }); };
 document.getElementById("to-dashboard").href = __ADDRESS__;
 ["alarm", "alarm-form", "alarm-sound", "stale"].forEach(function (id) { document.getElementById(id).hidden = true; });          // they start hidden in the real page
 var __detailsOpen = (typeof __DETAILS__ === "undefined") ? {} : __DETAILS__;                                                  // which sections start open, read from the real markup
@@ -1011,11 +1049,108 @@ class StaffPageEndToEndTests(unittest.TestCase):
         self.assertEqual(back[1], "Restarted the player, it had hung")
 
     def test_marking_done_forgets_the_draft(self):
-        press = ("(function () { var box = __find($('failures'), function (n) { return n.tag === 'input'; }); box.value = 'fixed'; box.listeners.input(); "
-                 "__find($('failures'), function (n) { return n.tag === 'button' && n.textContent === 'Mark done'; }).listeners.click(); return window.sessionStorage.getItem('watchdog-staff-notes'); })()")
+        press = self.fill("network", "fixed_connection", "fixed", press=True, then="window.sessionStorage.getItem('watchdog-staff-notes')")          # the two choices are required before the press goes out
         out = page_eval([answer(view([sfail()])), press, answer(view([])), "window.sessionStorage.getItem('watchdog-staff-notes')"])
         self.assertEqual(json.loads(out[1]), {"f1": "fixed"})
         self.assertEqual(json.loads(out[3]), {})
+
+    # ---- The resolve form (his words, 2026-11-16): two choices, an optional note, one button ----
+    CAUSE = "__find($('failures'), function (n) { return n.tag === 'select' && n.attrs['aria-label'] === 'Cause for MAIN - USA'; })"
+    FIX = "__find($('failures'), function (n) { return n.tag === 'select' && n.attrs['aria-label'] === 'What you did for MAIN - USA'; })"
+    NOTE = "__find($('failures'), function (n) { return n.tag === 'input'; })"
+    GO = "__find($('failures'), function (n) { return n.tag === 'button' && n.textContent === 'Mark done'; })"
+
+    def fill(self, cause="", fix="", note="", press=False, then="null"):
+        """JS that sets the form the way a person would (a value and the change or input event) and optionally presses Mark done."""
+        lines = [f"var c = {self.CAUSE}, f = {self.FIX}, n = {self.NOTE}, g = {self.GO};"]
+        if cause:
+            lines.append(f"c.value = '{cause}'; c.listeners.change();")
+        if fix:
+            lines.append(f"f.value = '{fix}'; f.listeners.change();")
+        if note:
+            lines.append(f"n.value = '{note}'; n.listeners.input();")
+        if press:
+            lines.append("g.listeners.click();")
+        return "(function () { " + " ".join(lines) + f" return {then}; }})()"
+
+    def test_the_resolve_form_offers_the_two_lists_as_choices_with_a_note_and_one_button(self):
+        code = (f"(function () {{ var c = {self.CAUSE}, f = {self.FIX}; return {{c: c.children.map(function (o) {{ return [o.value, o.textContent]; }}), "
+                f"f: f.children.map(function (o) {{ return [o.value, o.textContent]; }}), buttons: __buttons($('failures')), note: {self.NOTE}.maxLength}}; }})()")
+        out = page_eval([answer(view([sfail()])), code])[1]
+        staff = tsl.staff
+        self.assertEqual(out["c"], [["", "Choose the cause"]] + [[key, label] for key, label in staff.RESOLVE_CAUSES])
+        self.assertEqual(out["f"], [["", "Choose what you did"]] + [[key, label] for key, label in staff.RESOLVE_FIXES])
+        self.assertIn("Mark done", out["buttons"])
+        self.assertEqual(out["note"], 200)
+
+    # The warning sits INSIDE the form, right above the button (a message in the My shift card at the top of the page would be out of sight, found by looking at the real page).
+    WARN = "__find($('failures'), function (n) { return n.tag === 'p' && n.attrs.role === 'alert'; })"
+
+    def test_pressing_done_with_a_choice_missing_says_which_beside_the_button_and_sends_nothing(self):
+        shown = f"{self.WARN}.textContent + '|' + {self.WARN}.hidden + '|' + __pending.length"
+        for cause, fix, expected in (("", "", "Choose what the cause was."), ("network", "", "Choose what you did."), ("", "restarted_player", "Choose what the cause was.")):
+            out = page_eval([answer(view([sfail()])), self.fill(cause, fix, press=True, then=shown)])[1]
+            self.assertEqual(out, expected + "|false|0", (cause, fix))
+
+    def test_the_warning_starts_hidden_and_goes_away_when_a_choice_is_changed_or_the_form_is_sent(self):
+        self.assertTrue(page_eval([answer(view([sfail()])), f"{self.WARN}.hidden"])[1])
+        again = f"(function () {{ var w = {self.WARN}; {self.CAUSE}.value = 'network'; {self.CAUSE}.listeners.change(); return w.hidden; }})()"
+        out = page_eval([answer(view([sfail()])), self.fill(press=True), again])
+        self.assertFalse(out[1])
+        self.assertTrue(out[2])                                                                           # choosing something clears the old complaint
+        sent = page_eval([answer(view([sfail()])), self.fill("network", "fixed_connection", press=True, then=f"{self.WARN}.hidden")])
+        self.assertTrue(sent[1])
+
+    def test_a_warning_survives_the_refresh_that_redraws_the_list_every_few_seconds_until_it_is_dealt_with(self):
+        refresh = f"(function () {{ render({json.dumps(view([sfail()]))}); return {self.WARN}.textContent + '|' + {self.WARN}.hidden; }})()"
+        out = page_eval([answer(view([sfail()])), self.fill(press=True), refresh])
+        self.assertEqual(out[2], "Choose what the cause was.|false")                                    # redrawn, and still there to be read
+        cleared = f"(function () {{ {self.CAUSE}.value = 'network'; {self.CAUSE}.listeners.change(); render({json.dumps(view([sfail()]))}); return {self.WARN}.hidden; }})()"
+        self.assertTrue(page_eval([answer(view([sfail()])), self.fill(press=True), cleared])[2])         # once a choice is made it is gone, and stays gone after the next redraw
+
+    def test_other_without_a_written_note_is_asked_for_before_anything_is_sent(self):
+        out = page_eval([answer(view([sfail()])), self.fill("other", "restarted_player", press=True, then=f"{self.WARN}.textContent + '|' + __pending.length")])[1]
+        self.assertEqual(out, "You chose Other: write what happened in the details.|0")
+
+    def test_a_finished_form_sends_both_choices_and_the_note_to_the_server(self):
+        out = page_eval([answer(view([sfail()])), self.fill("network", "fixed_connection", "the cable was kicked", press=True, then="JSON.parse(__pending[0].options.body)")])[1]
+        self.assertEqual(out, {"action": "done", "fid": "f1", "note": "the cable was kicked", "cause": "network", "fix": "fixed_connection"})
+
+    def test_the_choices_are_kept_in_the_tab_and_come_back_after_the_return(self):
+        saved = page_eval([answer(view([sfail()])), self.fill("network", then="window.sessionStorage.getItem('watchdog-staff-choices')")])[1]
+        self.assertEqual(json.loads(saved), {"f1": "network/"})
+        back = page_eval([answer(view([sfail()])), f"[{self.CAUSE}.value, {self.FIX}.value]"], store={"watchdog-staff-choices": saved})
+        self.assertEqual(back[1], ["network", ""])
+        stale = page_eval([answer(view([sfail()])), f"[{self.CAUSE}.value, {self.FIX}.value]"], store={"watchdog-staff-choices": json.dumps({"f1": "removed_long_ago/restarted_player"})})
+        self.assertEqual(stale[1], ["", "restarted_player"])                                              # a choice that is no longer offered is not put back
+
+    def test_marking_done_forgets_the_choices_as_well_as_the_note(self):
+        out = page_eval([answer(view([sfail()])), self.fill("network", "fixed_connection", "fixed", press=True, then="window.sessionStorage.getItem('watchdog-staff-choices')"),
+                         answer(view([])), "[window.sessionStorage.getItem('watchdog-staff-choices'), window.sessionStorage.getItem('watchdog-staff-notes')]"])
+        self.assertEqual(json.loads(out[1]), {"f1": "network/fixed_connection"})
+        self.assertEqual([json.loads(text) for text in out[3]], [{}, {}])
+
+    def test_a_refresh_never_closes_a_list_the_person_has_open_but_does_redraw_otherwise(self):
+        def again(tag_name):
+            return (f"(function () {{ var c = {self.CAUSE}; c.tagName = '{tag_name}'; $('failures').contains = function () {{ return true; }}; document.activeElement = c; "
+                    f"render({json.dumps(view([sfail()]))}); return {self.CAUSE} === c; }})()")
+        self.assertTrue(page_eval([answer(view([sfail()])), again("SELECT")])[1])                      # the same list is still there: an open choice list is not pulled away
+        self.assertFalse(page_eval([answer(view([sfail()])), again("BUTTON")])[1])                      # focus somewhere else: the list refreshes as before
+
+    def test_the_finished_list_names_the_cause_and_what_was_done(self):
+        done = {"fid": "d1", "studio": "MAIN-USA", "display": "MAIN - USA", "done_by": "Ada", "done_at": "2026-11-08T10:30:00+00:00", "note": "kicked cable", "cause": "Network or connection problem", "fix": "Fixed the network or cable connection"}
+        old = {**done, "fid": "d2", "cause": None, "fix": None, "note": ""}
+        page = {**view([]), "done": [done, old]}
+        out = page_eval([answer(page), "$('done').children[0].children.map(function (c) { return __text(c); })"])[1]       # one card per finished failure (2026-11-22: a list of cards, not sentences)
+        self.assertEqual(len(out), 2)
+        self.assertIn("MAIN - USA", out[0])
+        self.assertIn("Finished by Ada", out[0])
+        self.assertIn("Cause Network or connection problem", out[0])                                     # the two short answers are chips
+        self.assertIn("Action Fixed the network or cable connection", out[0])
+        self.assertIn("Note kicked cable", out[0])                                                       # the free note is folded behind a Note toggle, never run into a sentence
+        self.assertNotIn("Cause:", out[0])
+        self.assertIn("No cause or action recorded", out[1])                                             # an old finish with no answers says so plainly
+        self.assertNotIn("Note", out[1])
 
     def test_without_any_audio_support_the_page_still_works_and_still_shows_the_strip(self):
         out = page_eval([answer(view([sfail()])), "__fire('pointerdown'), __state()"], audio=False)[1]
@@ -1139,7 +1274,7 @@ class HisPanelHasNothingToAssignTests(unittest.TestCase):
         for needle in ('action: "assign"', 'action: "unassign"', 'el("button", "Assign"', '" (remove)"', 'type = "checkbox"', "Nobody is on shift to assign", "Tick at least one person"):
             self.assertNotIn(needle, PANEL, needle)
         self.assertNotIn("Only you add, reset, disable and assign", PANEL)
-        self.assertIn("assigned automatically", PANEL)                                  # and the page says why there is nothing to press
+        self.assertNotIn("assigned automatically", PANEL)                               # his words, 2026-11-23: "no explain or guides, it should always be simple", so the card no longer explains why there is nothing to press
 
     def test_he_still_sees_who_holds_each_failure_and_who_is_on_it_and_can_mark_done_but_the_only_button_on_a_failure_is_done(self):
         out = panel_eval(["renderStaff(" + json.dumps(panel_view([panel_failure()], roster=[{"username": "ada", "display": "Ada", "since": "x", "long": False}])) + ", true), 0",
@@ -1157,7 +1292,14 @@ class HisPanelHasNothingToAssignTests(unittest.TestCase):
 
     def test_the_people_table_keeps_start_disable_and_delete(self):
         out = panel_eval(["renderStaff(" + json.dumps(panel_view()) + ", true), 0", "__buttons($('people'))"])[1]
-        self.assertEqual(sorted(set(out)), ["Delete", "Disable", "Start shift"])
+        self.assertEqual(sorted(set(out)), ["Delete", "Disable", "Make admin", "Manage", "Set password", "Start shift"])       # Manage (2026-11-23) holds the quiet ones; Make admin added 2026-11-16 (the unpublished design notes part 19), Set password 2026-11-17 (part 20)
+
+    def test_an_admin_in_the_people_table_shows_the_role_and_offers_make_staff_instead(self):
+        people = [{"username": "ada", "display": "Ada", "active": True, "role": "admin", "on_shift": False, "since": None, "long": False}]
+        out = panel_eval(["renderStaff(" + json.dumps(panel_view(people=people)) + ", true), 0", "__buttons($('people'))", "__text($('people'))"])
+        self.assertIn("Make staff", out[1])
+        self.assertNotIn("Make admin", out[1])
+        self.assertIn("ADMIN", out[2])                                                                  # the role is a word on the person's card (2026-11-22), not a table cell
 
     def test_the_server_door_is_left_alone_so_his_control_tool_can_still_assign_by_hand(self):
         self.assertIn('"assign"', inspect.getsource(listener).split("STAFF_PANEL_ACTIONS = ")[1].split("\n")[0])
@@ -1204,7 +1346,7 @@ class CollapsibleSectionTests(unittest.TestCase):
 
     def test_the_panel_summarises_its_people_in_one_line(self):
         people = [{"active": True, "on_shift": True}, {"active": True, "on_shift": False}, {"active": False, "on_shift": False}]
-        self.assertEqual(node_eval(tsp.function_body(PANEL, "peopleSummary"), [f"peopleSummary({json.dumps(people)})"])[0], "People: 2 active, 1 on shift")
+        self.assertEqual(node_eval(tsp.function_body(PANEL, "peopleSummary"), [f"peopleSummary({json.dumps(people)})"])[0], "Staff: 2 active, 1 on shift")
 
     def test_on_the_staff_page_a_new_alarm_opens_the_open_failures_section_even_if_the_person_folded_it(self):
         view_one = view([sfail()])
@@ -1231,7 +1373,7 @@ class CollapsibleSectionTests(unittest.TestCase):
                           "[$('sec-failures').open, $('sum-failures').textContent, $('sum-roster').textContent, $('sum-people').textContent, $('sum-done').textContent]",
                           "(function () { $('sec-failures').open = false; renderStaff(" + json.dumps(panel_view([panel_failure()], roster=roster, done=done)) + ", true); return $('sec-failures').open; })()",
                           "(function () { renderStaff(" + json.dumps(panel_view([panel_failure(), panel_failure(fid='f2', display='SITE-A')], roster=roster, done=done)) + ", true); return $('sec-failures').open; })()"])
-        self.assertEqual(out[1], [True, "Open failures: 1", "On shift now: Ada", "People: 2 active, 1 on shift", "Finished in the last 24 hours: 1"])
+        self.assertEqual(out[1], [True, "Open failures: 1", "On shift now: Ada", "Staff: 2 active, 1 on shift", "Finished in the last 24 hours: 1"])
         self.assertFalse(out[2])
         self.assertTrue(out[3])
 

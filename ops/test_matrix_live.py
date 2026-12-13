@@ -101,19 +101,19 @@ def main():
 
     code, text, _ = call(core, "POST", "/control/matrix/switch", key, {"preset": "main", "operator": "live test", "via": "control-key"})
     result = json_of(text)
-    check("MAIN PC is confirmed by a read-back from the real matrix", code == 200 and result.get("state") == "done" and result.get("after") == list(fx.MAIN_ROUTING), text[:200])
-    check("only the one output that was wrong was sent, as the guide's ASCII form", route_datagrams(standin) == ["2v5."], str(route_datagrams(standin)))
-    check("the stand-in's own routing changed only output 5", standin.routing == list(fx.MAIN_ROUTING), str(standin.routing))
+    check("MAIN SERVER is confirmed by a read-back from the real matrix", code == 200 and result.get("state") == "done" and result.get("after") == list(fx.MAIN_ROUTING), text[:200])
+    check("only the outputs that were wrong were sent, as the guide's ASCII form", route_datagrams(standin) == ["2v5,7,8.", "1v4."], str(route_datagrams(standin)))
+    check("the stand-in's own routing is now exactly the eight outputs of MAIN SERVER", standin.routing == list(fx.MAIN_ROUTING), str(standin.routing))
     code, text, _ = call(core, "POST", "/control/matrix/switch", key, {"preset": "main"})
-    check("pressing MAIN PC again says it is already in place and sends nothing", json_of(text).get("state") == "already" and route_datagrams(standin) == ["2v5."], text[:160])
+    check("pressing MAIN SERVER again says it is already in place and sends nothing", json_of(text).get("state") == "already" and route_datagrams(standin) == ["2v5,7,8.", "1v4."], text[:160])
     code, text, _ = call(core, "POST", "/control/matrix/switch", key, {"preset": "backup", "operator": "live test"})
-    check("BACKUP PC is confirmed and leaves outputs 3, 4, 7 and 8 as they were", json_of(text).get("state") == "done" and standin.routing == [7, 7, 2, 3, 7, 5, 7, 7], str(standin.routing))
+    check("BACKUP SERVER is confirmed as one whole routing", json_of(text).get("state") == "done" and standin.routing == list(fx.BACKUP_ROUTING), str(standin.routing))
     code, text, _ = call(core, "GET", "/control/matrix", key)
     status = json_of(text)
-    check("the status now names BACKUP PC as active and carries the last successful switch", status.get("active") == "backup" and (status.get("last_success") or {}).get("preset") == "backup", text[:200])
+    check("the status now names BACKUP SERVER as active and carries the last successful switch", status.get("active") == "backup" and (status.get("last_success") or {}).get("preset") == "backup", text[:200])
 
     code, text, _ = call(core, "POST", "/control/matrix/switch", key, {"preset": "brightsign"})
-    check("the emergency preset without its confirmation is refused and sends nothing", code == 400 and route_datagrams(standin).count("1v1,2,3,4,5,6.") == 0, text[:120])
+    check("the emergency preset without its confirmation is refused and sends nothing", code == 400 and route_datagrams(standin).count("1v1,2,3,4,5,6,7,8.") == 0, text[:120])
     code, text, _ = call(core, "POST", "/control/matrix/switch", key, {"preset": "5All."})
     check("a command string is not a preset and is refused", code == 400 and not any("All" in d for d in route_datagrams(standin)), text[:120])
 
@@ -121,17 +121,17 @@ def main():
     cookie = headers.get("set-cookie", "").split(";")[0]
     check("a super user's session cookie exists (the old key sign-in, no password set)", code == 200 and cookie.startswith("watchdog_control="), text[:100])
     code, text, _ = call(core, "POST", "/control/matrix/switch", {"Cookie": cookie, "Sec-Fetch-Site": "same-origin"}, {"preset": "main"})
-    check("that cookie alone can never switch the matrix on Core", code == 401 and standin.routing == [7, 7, 2, 3, 7, 5, 7, 7], f"{code} {text[:100]}")
+    check("that cookie alone can never switch the matrix on Core", code == 401 and standin.routing == list(fx.BACKUP_ROUTING), f"{code} {text[:100]}")
     # the super user on CORE'S OWN address (rule of 2026-11-10): Core reads and switches the matrix itself, through the browser endpoints
     code, text, _ = call(core, "GET", "/control/panel/matrix")
     check("on Core's own address, with no session, the browser endpoint does not exist", code == 404, f"{code} {text[:80]}")
     code, text, _ = call(core, "POST", "/control/panel/matrix", {"Sec-Fetch-Site": "same-origin"}, {"preset": "main"})
-    check("and a press with no session is refused the same way and sends nothing", code == 404 and standin.routing == [7, 7, 2, 3, 7, 5, 7, 7], f"{code} {text[:80]}")
+    check("and a press with no session is refused the same way and sends nothing", code == 404 and standin.routing == list(fx.BACKUP_ROUTING), f"{code} {text[:80]}")
     code, text, _ = call(core, "GET", "/control/panel/matrix", {"Cookie": cookie})
     seen = json_of(text)
-    check("the super user's session reads the matrix directly on Core's own address", code == 200 and seen.get("routing") == [7, 7, 2, 3, 7, 5, 7, 7] and seen.get("core_reached") is True, f"{code} {text[:120]}")
+    check("the super user's session reads the matrix directly on Core's own address", code == 200 and seen.get("routing") == list(fx.BACKUP_ROUTING) and seen.get("core_reached") is True, f"{code} {text[:120]}")
     code, text, _ = call(core, "POST", "/control/panel/matrix", {"Cookie": cookie}, {"preset": "main"})
-    check("a press that is not from the page itself is refused and sends nothing", code == 403 and standin.routing == [7, 7, 2, 3, 7, 5, 7, 7], f"{code} {text[:80]}")
+    check("a press that is not from the page itself is refused and sends nothing", code == 403 and standin.routing == list(fx.BACKUP_ROUTING), f"{code} {text[:80]}")
     code, text, _ = call(core, "POST", "/control/panel/matrix", {"Cookie": cookie, "Sec-Fetch-Site": "same-origin"}, {"preset": "main"})
     check("the super user's press from the page switches the real matrix and is confirmed by a read-back", code == 200 and json_of(text).get("state") == "done" and standin.routing == list(fx.MAIN_ROUTING), f"{code} {text[:160]}")
     code, text, _ = call(core, "GET", "/control/matrix", key)
@@ -156,7 +156,7 @@ def main():
     codes = sorted(code for code, _, _ in outcomes)
     final = tuple(standin.routing)
     check("two presses at once: one is refused as busy or both finish in turn, never a crash", codes in ([200, 200], [200, 409]), str(codes))
-    check("and outputs 1, 2, 5 and 6 end as one whole preset, never a mixture", (final[0], final[1], final[4], final[5]) in ((2, 2, 2, 3), (7, 7, 7, 5)), str(final))
+    check("and the eight outputs end as one whole preset, never a mixture", final in (tuple(fx.MAIN_ROUTING), tuple(fx.BACKUP_ROUTING)), str(final))
 
     # a silent matrix: the next two questions (one read, two tries) get no answer
     standin.replies[:] = [None, None]

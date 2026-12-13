@@ -6,6 +6,7 @@
 # Outputs:      Verdicts, alarm steps ("raise" / "restore" / nothing), and a JSON-ready snapshot for /status.
 # Dependencies: Python standard library only. main.py calls the *_locked functions while it holds its database lock and sends the e-mail / push / staff failure itself.
 import ipaddress
+import logging
 import math
 import os
 import re
@@ -13,7 +14,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+logger = logging.getLogger("site_c_feed")
+
 STREAMS = ("5004", "5005")
+# The words a stored critical alarm shows for each kind of fault. "lost" and "floor" are the studio PCs' multicast judge's; the zixi_* kinds are the Zixi reader's (zixi_feed.py).
+ZIXI_KIND_WORDS = {"zixi_input": "NO INPUT", "zixi_output": "OUTPUT DOWN", "zixi_device": "NO ANSWER"}
 # The owner's names (2026-11-08): 5005 is the MAIN stream, 5004 the BACKUP stream; the panel lists main first. STREAMS stays the order the streams are judged in.
 STREAM_ROLES = {"5005": ("main", "Main stream"), "5004": ("backup", "Backup stream")}
 DISPLAY_ORDER = ("5005", "5004")
@@ -82,9 +87,9 @@ def settings_from_environ(environ=None) -> Settings:
 
 
 def stream_title(stream: str) -> str:
-    """How an alarm, an e-mail and a staff failure name a stream: "Site C ZIXI Feed main stream (UDP 5005)"."""
+    """How an alarm, an e-mail and a staff failure name a stream: "Zixi Feed main stream (UDP 5005)"."""
     role = STREAM_ROLES.get(stream)
-    return f"Site C ZIXI Feed {role[0]} stream (UDP {stream})" if role else f"Site C ZIXI Feed {stream}"
+    return f"Zixi Feed {role[0]} stream (UDP {stream})" if role else f"Zixi Feed {stream}"
 
 
 # ---- What a PC says -------------------------------------------------------------------------------------------------------------------------------
@@ -216,6 +221,28 @@ def judge(witnesses, settings: Settings) -> Verdict:
 
 
 # ---- The alarm's life (pure) ----------------------------------------------------------------------------------------------------------------------
+def verdict_for(stream: str, witnesses, settings: Settings, basis=None) -> tuple:
+    """(verdict, "zixi" | "multicast"). `basis` is the Zixi source (zixi_feed.Feed on Core, zixi_feed.Relay on the standby), or None. While it gives a verdict for the stream, that verdict decides
+    (the Zixi's own readings of its inputs and its outputs to Site C, on the 45 / 60 second ladder). When it gives none (no login set up, a refused login, nothing read yet, Core silent
+    to the standby) the studio PCs' multicast readings decide, with the rules of the unpublished design notes, exactly as before the Zixi was read. A fault in the basis is logged and never
+    stops the judging: the multicast judge answers instead."""
+    if basis is not None:
+        try:
+            verdict = basis.verdict(stream)
+        except Exception as exc:  # noqa: BLE001 -- the alarm must still be judged when the Zixi reader has a surprise
+            logger.error("[site_c_feed] the Zixi basis failed (the studio PCs decide): %r", exc)
+            verdict = None
+        if verdict is not None:
+            return verdict, "zixi"
+    return judge(witnesses, settings), "multicast"
+
+
+def critical_word(kind: Optional[str], settings: Settings) -> str:
+    if kind == "lost":
+        return "LOST"
+    return ZIXI_KIND_WORDS.get(kind) or f"BELOW {settings.floor_mbit:g} MBIT/S"
+
+
 def empty_alert() -> dict:
     return {"level": "ok", "kind": None, "cause": "", "changed_utc": None, "clear_since_utc": None}
 
@@ -344,13 +371,14 @@ def _stored_alert(conn, stream: str) -> dict:
     return rows[0] if rows else empty_alert()
 
 
-def evaluate_locked(conn, now: datetime, settings: Optional[Settings] = None) -> list:
-    """Judges both streams, stores any change of alarm state, and returns what the caller must DO after it releases its lock: one dict per alarm to raise or restore."""
+def evaluate_locked(conn, now: datetime, settings: Optional[Settings] = None, basis=None) -> list:
+    """Judges both streams, stores any change of alarm state, and returns what the caller must DO after it releases its lock: one dict per alarm to raise or restore. `basis` is the Zixi
+    source (see verdict_for); each action says which basis judged it (`via`) and carries the Zixi's own rows for the e-mail (`details`)."""
     settings = settings or Settings()
     actions = []
     for stream in STREAMS:
         witnesses = _witnesses(conn, stream, now, settings)
-        verdict = judge(witnesses, settings)
+        verdict, via = verdict_for(stream, witnesses, settings, basis)
         stored = _stored_alert(conn, stream)
         row, action = next_step(stored, verdict, now, settings)
         if row != stored:
@@ -361,9 +389,19 @@ def evaluate_locked(conn, now: datetime, settings: Optional[Settings] = None) ->
                 (stream, row["level"], row["kind"], row["cause"], row["changed_utc"], row["clear_since_utc"]))
         if action:
             actions.append({"action": action, "stream": stream, "kind": row["kind"] or stored.get("kind"), "cause": row["cause"] or stored.get("cause", ""),
+                            "via": via, "details": _details(basis, stream) if via == "zixi" else [],
                             "witnesses": [{"source": w.source_id, "state": classify(w, settings), "mbit_per_s": round(w.mbit_per_s, 2), "idle_seconds": int(w.idle_seconds),
                                            "age_seconds": int(w.age_seconds)} for w in witnesses]})
     return actions
+
+
+def _details(basis, stream: str) -> list:
+    """The Zixi's own rows for an alarm e-mail, as [label, text] pairs; empty (and logged) if the basis cannot say."""
+    try:
+        return [[str(label), str(text)] for label, text in basis.details(stream)]
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[site_c_feed] the Zixi details failed (the alarm is sent without them): %r", exc)
+        return []
 
 
 def _history(conn, stream: str, now: datetime) -> list:
@@ -414,7 +452,7 @@ def _packet_details(conn, stream: str) -> dict:
     return {row["source_id"]: row for row in rows}
 
 
-def snapshot(conn, now: datetime, settings: Optional[Settings] = None) -> dict:
+def snapshot(conn, now: datetime, settings: Optional[Settings] = None, basis=None) -> dict:
     """What /status carries and the dashboard panel draws. It judges live, so the panel is current between heartbeats; a stored critical alarm stays on show until it has
     really cleared. The only address in it is the encoder's multicast group (shown on the panel at the owner's request, 2026-11-08); no encoder or PC address appears: the
     page can be opened from outside the studio."""
@@ -423,12 +461,13 @@ def snapshot(conn, now: datetime, settings: Optional[Settings] = None) -> dict:
     latest = _rows(conn, "SELECT source_id, stream, listening, error, taken_utc FROM site_c_feed_latest ORDER BY source_id")
     for stream in DISPLAY_ORDER:
         witnesses = _witnesses(conn, stream, now, settings)
-        verdict = judge(witnesses, settings)
+        verdict, via = verdict_for(stream, witnesses, settings, basis)
+        pcs = verdict if via == "multicast" else judge(witnesses, settings)       # what the studio PCs' own readings say, shown in the card's multicast fold whatever basis decides
         stored = _stored_alert(conn, stream)
         critical = stored["level"] == "critical"
         level = "critical" if critical else verdict.level
         if critical:
-            word = "LOST" if stored["kind"] == "lost" else f"BELOW {settings.floor_mbit:g} MBIT/S"
+            word = critical_word(stored["kind"], settings)
             cause = stored["cause"]
         else:
             word, cause = verdict.word, verdict.cause
@@ -442,11 +481,11 @@ def snapshot(conn, now: datetime, settings: Optional[Settings] = None) -> dict:
         entries += [{"source": row["source_id"], "state": "cannot_listen", "error": row["error"], "age_seconds": int((now - _utc(row["taken_utc"])).total_seconds())}
                     for row in latest if row["stream"] == stream and not row["listening"]]
         role, label = STREAM_ROLES[stream]
-        streams.append({"stream": stream, "role": role, "label": label, "address": f"udp://@{settings.group}:{stream}", "live": _live(conn, stream, now), "fine": _fine(conn, stream, now), "level": level, "word": word, "cause": cause, "mbit_per_s": round(max((w.mbit_per_s for w in witnesses), default=0.0), 2),
-                        "heard_by": list(verdict.heard_by), "witnesses": entries, "history": _history(conn, stream, now),
+        streams.append({"stream": stream, "role": role, "label": label, "address": f"udp://@{settings.group}:{stream}", "live": _live(conn, stream, now), "fine": _fine(conn, stream, now), "via": via, "multicast": {"level": pcs.level, "word": pcs.word, "cause": pcs.cause}, "level": level, "word": word, "cause": cause, "mbit_per_s": round(max((w.mbit_per_s for w in witnesses), default=0.0), 2),
+                        "heard_by": list(pcs.heard_by), "witnesses": entries, "history": _history(conn, stream, now),
                         "alarm": {"level": stored["level"], "kind": stored["kind"], "cause": stored["cause"], "since": stored["changed_utc"],
                                   "clearing": critical and verdict.any_fine}})
-    return {"reporting": bool(latest), "floor_mbit": settings.floor_mbit, "lost_after_seconds": settings.lost_after_seconds, "floor_seconds": settings.floor_seconds,
+    return {"reporting": bool(latest), "basis": "zixi" if any(item["via"] == "zixi" for item in streams) else "multicast", "floor_mbit": settings.floor_mbit, "lost_after_seconds": settings.lost_after_seconds, "floor_seconds": settings.floor_seconds,
             "group": settings.group, "expected_mbit": settings.expected_mbit, "live_seconds": LIVE_SECONDS, "live_step_seconds": LIVE_STEP_SECONDS, "streams": streams}
 
 

@@ -1,0 +1,925 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<version>2.10</version>
+<runtime>0000-00-00 09:37:58</runtime>
+<systime>2026-11-16 14:18:11</systime>
+<buildtime>Oct  8 2025 21:38:41</buildtime>
+<deviceid>10958</deviceid>
+<cpuinfo>Hi3531DV200 INPUTx4</cpuinfo>
+<ndi>0</ndi>
+<ndi_licence>0</ndi_licence>
+<cpuusage>5</cpuusage>
+<cpu_junction_temperature>55</cpu_junction_temperature>
+<memoryfree>336664</memoryfree>
+<memorytotal>494760</memorytotal>
+<disk>
+<storage_type>0</storage_type>
+<remote_nfs_addr>192.168.1.100:/nfsroot/</remote_nfs_addr>
+<remote_samba_addr>\\192.168.1.100\share\</remote_samba_addr>
+<storage_local_device></storage_local_device>
+<exist>0</exist>
+<unformat>0</unformat>
+<disk_mount>0</disk_mount>
+<full>1</full>
+<slow>0</slow>
+<totalspace>0</totalspace>
+<freespace>0</freespace>
+<record>0</record>
+<recording>0</recording>
+<record_pause>0</record_pause>
+<samba_server>\\192.168.7.166\encoder\</samba_server>
+</disk>
+<net_status>1</net_status>
+<net_packet_sent>520</net_packet_sent>
+<net_packet_dropped>0</net_packet_dropped>
+<udp_packet_sent>34077802</udp_packet_sent>
+<udp_packet_dropped>0</udp_packet_dropped>
+<udp_packet_unsent>0</udp_packet_unsent>
+<lan_dhcp>
+<enable>0</enable>
+</lan_dhcp>
+<aisamplerate>48000</aisamplerate>
+<aitick>0</aitick>
+<g4>
+<dev_exist>0</dev_exist>
+</g4>
+<wifi>
+<dev_exist>0</dev_exist>
+</wifi>
+<ai id='0'>
+<samplerate>48000</samplerate>
+<audio_ok>0</audio_ok>
+</ai>
+<ai id='1'>
+<samplerate>48000</samplerate>
+<audio_ok>0</audio_ok>
+</ai>
+<ai id='2'>
+<samplerate>48000</samplerate>
+<audio_ok>0</audio_ok>
+</ai>
+<ai id='3'>
+<samplerate>48000</samplerate>
+<audio_ok>0</audio_ok>
+</ai>
+<vi id='0'>
+<framerate>60</framerate>
+<int_cnt>1040338</int_cnt>
+<lost_int>2</lost_int>
+<width>1920</width>
+<height>1080</height>
+<interlaced>1</interlaced>
+<video_ok>1</video_ok>
+<venc id='0'>
+<left_pics>1</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>0</no_use>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>5000</bitrate>
+<ts_url0>http://192.168.7.166/0.ts</ts_url0>
+<flv_url0>http://192.168.7.166/0.flv</flv_url0>
+<multicast_url0>udp://@224.1.1.1:5005</multicast_url0>
+<fmp4_url0>http://192.168.7.166/0.mp4</fmp4_url0>
+</venc>
+<venc id='1'>
+<left_pics>1</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>0</no_use>
+<codec>265</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>1500</bitrate>
+<ts_url0>http://192.168.7.166/1.ts</ts_url0>
+<rtmp_publish_url_0>rtmp://us-east.castr.io/static/KEY-MASKED</rtmp_publish_url_0>
+<rtmp_status_0>0</rtmp_status_0>
+<srt_url0>srt://0.0.0.0:10001</srt_url0>
+<srt_publish_url0>srt://203.0.113.9</srt_publish_url0>
+<srt_publish_status>-1</srt_publish_status>
+</venc>
+<venc id='2'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+<venc id='3'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+</vi>
+<vi id='1'>
+<framerate>60</framerate>
+<int_cnt>1040337</int_cnt>
+<lost_int>2</lost_int>
+<width>1920</width>
+<height>1080</height>
+<interlaced>1</interlaced>
+<video_ok>1</video_ok>
+<venc id='0'>
+<left_pics>1</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>0</no_use>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>5000</bitrate>
+<ts_url0>http://192.168.7.166/4.ts</ts_url0>
+<flv_url0>http://192.168.7.166/4.flv</flv_url0>
+<multicast_url0>udp://@224.1.1.1:5004</multicast_url0>
+<fmp4_url0>http://192.168.7.166/4.mp4</fmp4_url0>
+</venc>
+<venc id='1'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>1280</width>
+<height>720</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+<venc id='2'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+<venc id='3'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+</vi>
+<vi id='2'>
+<framerate>60</framerate>
+<int_cnt>2080587</int_cnt>
+<lost_int>2</lost_int>
+<width>1920</width>
+<height>1080</height>
+<interlaced>0</interlaced>
+<video_ok>1</video_ok>
+<venc id='0'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>0</no_use>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>3000</bitrate>
+<ts_url0>http://192.168.7.166/8.ts</ts_url0>
+<fmp4_url0>http://192.168.7.166/8.mp4</fmp4_url0>
+</venc>
+<venc id='1'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>1280</width>
+<height>720</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+<venc id='2'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+<venc id='3'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+</vi>
+<vi id='3'>
+<framerate>60</framerate>
+<int_cnt>2080580</int_cnt>
+<lost_int>2</lost_int>
+<width>1920</width>
+<height>1080</height>
+<interlaced>0</interlaced>
+<video_ok>1</video_ok>
+<venc id='0'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>0</no_use>
+<codec>96</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>3000</bitrate>
+<fmp4_url0>http://192.168.7.166/12.mp4</fmp4_url0>
+</venc>
+<venc id='1'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>265</codec>
+<width>1920</width>
+<height>1080</height>
+<framerate>30</framerate>
+<bitrate>1500</bitrate>
+</venc>
+<venc id='2'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>800</bitrate>
+</venc>
+<venc id='3'>
+<left_pics>0</left_pics>
+<left_stream_bytes>0</left_stream_bytes>
+<left_stream_frames>0</left_stream_frames>
+<packs>0</packs>
+<enable>1</enable>
+<no_use>1</no_use>
+<codec>96</codec>
+<width>640</width>
+<height>360</height>
+<framerate>30</framerate>
+<bitrate>3200</bitrate>
+</venc>
+</vi>
+<hls_cache>
+<stream id='0'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='1'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='2'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='3'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='4'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='5'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='6'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='7'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='8'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='9'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='10'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='11'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='12'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='13'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='14'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='15'>
+<list_size>0</list_size>
+<delay_list_size>0</delay_list_size>
+<cached_size>0</cached_size>
+</stream>
+</hls_cache>
+<hls_mp4_cache>
+<stream id='0'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='1'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='2'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='3'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='4'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='5'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='6'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='7'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='8'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='9'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='10'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='11'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='12'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='13'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='14'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+<stream id='15'>
+<list_size>0</list_size>
+<cached_size>0</cached_size>
+</stream>
+</hls_mp4_cache>
+<stream_speeds>
+<stream id='0'>
+<push_speed>1226</push_speed>
+<total_size>16373162340</total_size>
+</stream>
+<stream id='1'>
+<push_speed>1143</push_speed>
+<total_size>6765202791</total_size>
+</stream>
+<stream id='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4'>
+<push_speed>1238</push_speed>
+<total_size>16372909805</total_size>
+</stream>
+<stream id='5'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8'>
+<push_speed>2213</push_speed>
+<total_size>9580584851</total_size>
+</stream>
+<stream id='9'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12'>
+<push_speed>2218</push_speed>
+<total_size>9580411018</total_size>
+</stream>
+<stream id='13'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+</stream_speeds>
+<rtmp_push_speeds>
+<stream id='0' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='0' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='0' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='1' rtmp_index='0'>
+<push_speed>1271</push_speed>
+<total_size>7313450564</total_size>
+</stream>
+<stream id='1' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='1' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='2' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='2' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='2' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='5' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='5' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='5' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='9' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='9' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='9' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='13' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='13' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='13' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15' rtmp_index='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15' rtmp_index='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15' rtmp_index='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+</rtmp_push_speeds>
+<srt_push_speeds>
+<stream id='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='5'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='9'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='13'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+</srt_push_speeds>
+<hls_push_speeds>
+<stream id='0'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='1'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='2'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='3'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='4'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='5'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='6'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='7'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='8'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='9'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='10'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='11'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='12'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='13'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='14'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+<stream id='15'>
+<push_speed>0</push_speed>
+<total_size>0</total_size>
+</stream>
+</hls_push_speeds>
+<disk_list>
+</disk_list>
+<trtc_status>
+<trtc id='0'>
+
+</trtc>
+<trtc id='1'>
+
+</trtc>
+<trtc id='2'>
+
+</trtc>
+<trtc id='3'>
+
+</trtc>
+<trtc id='4'>
+
+</trtc>
+<trtc id='5'>
+
+</trtc>
+<trtc id='6'>
+
+</trtc>
+<trtc id='7'>
+
+</trtc>
+<trtc id='8'>
+
+</trtc>
+<trtc id='9'>
+
+</trtc>
+<trtc id='10'>
+
+</trtc>
+<trtc id='11'>
+
+</trtc>
+<trtc id='12'>
+
+</trtc>
+<trtc id='13'>
+
+</trtc>
+<trtc id='14'>
+
+</trtc>
+<trtc id='15'>
+
+</trtc>
+</trtc_status>
+<user>
+<ts0>0</ts0>
+<flv0>0</flv0>
+<pri0>0</pri0>
+<web>7</web>
+<rtsp>0</rtsp>
+</user>
+</status>

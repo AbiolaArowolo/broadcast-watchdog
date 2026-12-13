@@ -12,6 +12,7 @@ from a read-back that matches; a lost datagram is resent; a route that never app
 stops answering is never described as switched; a second press while one runs is refused without sending anything; and no preset is ever shown as active unless the matrix says so.
 """
 import sqlite3
+import importlib
 import sys
 import threading
 import unittest
@@ -92,44 +93,54 @@ class ProtocolTests(unittest.TestCase):
 
 class PresetTests(unittest.TestCase):
     def test_main_and_backup_are_exactly_what_the_owner_wrote(self):
+        # His routings of 2026-11-24, one input for each of the eight outputs, with output 8 moved to the USA feed on 2026-12-08 (the ZowieBox-SDI): MAIN [2, 2, 2, 1, 2, 3, 2, 2] and BACKUP [7, 7, 7, 1, 7, 5, 7, 7].
         main, backup = matrix.PRESETS["main"], matrix.PRESETS["backup"]
-        self.assertEqual(main.wanted(), {1: 2, 2: 2, 5: 2, 6: 3})
-        self.assertEqual(backup.wanted(), {1: 7, 2: 7, 5: 7, 6: 5})
-        self.assertEqual(main.outputs, (1, 2, 5, 6))
-        self.assertEqual(backup.outputs, (1, 2, 5, 6))
+        self.assertEqual(main.wanted(), {1: 2, 2: 2, 3: 2, 4: 1, 5: 2, 6: 3, 7: 2, 8: 2})
+        self.assertEqual(backup.wanted(), {1: 7, 2: 7, 3: 7, 4: 1, 5: 7, 6: 5, 7: 7, 8: 7})
+        self.assertEqual([main.wanted()[output] for output in range(1, 9)], list(fx.MAIN_ROUTING))
+        self.assertEqual([backup.wanted()[output] for output in range(1, 9)], list(fx.BACKUP_ROUTING))
+        self.assertEqual(main.outputs, (1, 2, 3, 4, 5, 6, 7, 8))
+        self.assertEqual(backup.outputs, (1, 2, 3, 4, 5, 6, 7, 8))
 
-    def test_brightsign_is_input_1_to_outputs_1_to_6_and_asks_for_confirmation(self):
-        # The owner's answer of 2026-11-10 ("1,2,3,4,5,6", replacing "12345" of 2026-11-09): the emergency outputs are 1 to 6.
+    def test_brightsign_is_input_1_to_all_eight_outputs_and_asks_for_confirmation(self):
+        # The owner's answer of 2026-11-24 ("bright sign when pressed should be (1,1,1,1,1,1,1,1)"), replacing outputs 1 to 6 of 2026-11-10.
         brightsign = matrix.PRESETS["brightsign"]
         self.assertTrue(brightsign.configured)
-        self.assertEqual(brightsign.wanted(), {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1})
-        self.assertEqual(brightsign.outputs, (1, 2, 3, 4, 5, 6))
+        self.assertEqual(brightsign.wanted(), {output: 1 for output in range(1, 9)})
+        self.assertEqual(brightsign.outputs, (1, 2, 3, 4, 5, 6, 7, 8))
         self.assertTrue(brightsign.needs_confirm)
         self.assertFalse(matrix.PRESETS["main"].needs_confirm)
         self.assertFalse(matrix.PRESETS["backup"].needs_confirm)
         self.assertEqual(matrix.PRESET_ORDER, ("main", "backup", "brightsign"))
 
-    def test_main_and_backup_stay_strictly_as_written_and_never_set_outputs_3_and_4(self):
-        # The owner's answer of 2026-11-09: "follow this route ... STRICTLY". So an emergency leaves outputs 3 and 4 on BrightSign until they are changed by hand.
+    def test_main_and_backup_now_own_all_eight_outputs_put_output_4_on_brightsign_and_output_8_on_the_usa_feed(self):
+        # Changed by the owner on 2026-11-24: a normal preset is a whole routing. Output 3 (the Site C + Roku encoder's third input) follows the USA feed, and outputs 4 and 8 are
+        # BrightSign, so after an emergency MAIN or BACKUP puts EVERYTHING back (before, outputs 3 and 4 stayed on BrightSign until changed by hand).
         for key in ("main", "backup"):
-            self.assertEqual(matrix.PRESETS[key].outputs, (1, 2, 5, 6))
-        for command in matrix.commands_for(matrix.PRESETS["main"], fx.EVERYTHING_ON_BRIGHTSIGN) + matrix.commands_for(matrix.PRESETS["backup"], fx.EVERYTHING_ON_BRIGHTSIGN):
-            outputs = {int(number) for number in command.decode().split("v")[1].rstrip(".").split(",")}      # the part after the "v" names OUTPUTS (input 3 is a real source)
-            self.assertFalse(outputs & {3, 4}, command)
+            preset = matrix.PRESETS[key]
+            self.assertEqual(preset.outputs, (1, 2, 3, 4, 5, 6, 7, 8))
+            self.assertEqual(preset.wanted()[4], 1)
+        self.assertEqual(matrix.PRESETS["main"].wanted()[3], 2)           # Main Server USA
+        self.assertEqual(matrix.PRESETS["backup"].wanted()[3], 7)         # Backup Server USA
+        # 2026-12-08, his words: MAIN USA to output 8 when MAIN is selected, and the USA feed to output 8 when BACKUP is selected (output 8 feeds the ZowieBox-SDI).
+        self.assertEqual((matrix.PRESETS["main"].wanted()[8], matrix.PRESETS["backup"].wanted()[8], matrix.PRESETS["brightsign"].wanted()[8]), (2, 7, 1))
 
     def test_input_names_are_the_owners(self):
-        self.assertEqual(matrix.INPUT_NAMES, {1: "BrightSign Player", 2: "Main Server USA", 3: "Main Server Caribbean", 5: "Backup Server Caribbean", 7: "Backup Server USA"})
+        self.assertEqual(matrix.INPUT_NAMES, {1: "BrightSign LS425 Player", 2: "Main Server USA", 3: "Main Server Caribbean", 4: "ZowieBox-SDI Encoder/Decoder", 5: "Backup Server Caribbean", 7: "Backup Server USA"})
 
     def test_from_a_full_change_main_sends_one_datagram_per_input_in_the_preset_order(self):
+        # From everything on BrightSign output 4 is already right, so only the USA and the Caribbean datagrams go (the USA feed first; since 2026-12-08 it includes output 8).
         sent = matrix.commands_for(matrix.PRESETS["main"], fx.EVERYTHING_ON_BRIGHTSIGN)
-        self.assertEqual(sent, [b"2v1,2,5.", b"3v6."])
+        self.assertEqual(sent, [b"2v1,2,3,5,7,8.", b"3v6."])
         sent = matrix.commands_for(matrix.PRESETS["backup"], fx.EVERYTHING_ON_BRIGHTSIGN)
-        self.assertEqual(sent, [b"7v1,2,5.", b"5v6."])
+        self.assertEqual(sent, [b"7v1,2,3,5,7,8.", b"5v6."])
 
     def test_only_outputs_that_are_wrong_are_sent(self):
-        self.assertEqual(matrix.commands_for(matrix.PRESETS["main"], fx.LIVE_ROUTING), [b"2v5."])
-        self.assertEqual(matrix.commands_for(matrix.PRESETS["backup"], fx.LIVE_ROUTING), [b"7v1,2.", b"5v6."])
+        self.assertEqual(matrix.commands_for(matrix.PRESETS["main"], fx.LIVE_ROUTING), [b"2v5,7,8.", b"1v4."])
+        self.assertEqual(matrix.commands_for(matrix.PRESETS["backup"], fx.LIVE_ROUTING), [b"7v1,2,3.", b"5v6.", b"1v4."])
         self.assertEqual(matrix.commands_for(matrix.PRESETS["main"], fx.MAIN_ROUTING), [])
+        # the real reading of 2026-11-24: MAIN only has to move outputs 3 and 8, both to the USA feed, so ONE datagram goes
+        self.assertEqual(matrix.commands_for(matrix.PRESETS["main"], fx.READING_2026_11_24), [b"2v3,8."])
 
     def test_a_preset_never_touches_an_output_it_does_not_own(self):
         for key in ("main", "backup"):
@@ -140,31 +151,34 @@ class PresetTests(unittest.TestCase):
 
     def test_the_live_routing_matches_no_preset_and_the_page_can_say_which_outputs_differ(self):
         self.assertIsNone(matrix.active_preset(fx.LIVE_ROUTING))
-        self.assertEqual(matrix.differences(fx.LIVE_ROUTING, matrix.PRESETS["main"]), [5])
-        self.assertEqual(matrix.differences(fx.LIVE_ROUTING, matrix.PRESETS["backup"]), [1, 2, 6])
+        self.assertEqual(matrix.differences(fx.LIVE_ROUTING, matrix.PRESETS["main"]), [4, 5, 7, 8])
+        self.assertEqual(matrix.differences(fx.LIVE_ROUTING, matrix.PRESETS["backup"]), [1, 2, 3, 4, 6])
+        self.assertIsNone(matrix.active_preset(fx.READING_2026_11_24))           # after this change the live matrix of 2026-11-24 matches no preset until MAIN is pressed once
+        self.assertEqual(matrix.differences(fx.READING_2026_11_24, matrix.PRESETS["main"]), [3, 8])
 
     def test_a_preset_is_active_only_when_every_one_of_its_outputs_matches(self):
         self.assertEqual(matrix.active_preset(fx.MAIN_ROUTING), "main")
         self.assertEqual(matrix.active_preset(fx.BACKUP_ROUTING), "backup")
-        for index in range(8):
-            if index + 1 in (1, 2, 5, 6):
-                broken = list(fx.MAIN_ROUTING)
-                broken[index] = 8
-                self.assertIsNone(matrix.active_preset(tuple(broken)), f"output {index + 1} wrong")
+        for index in range(8):                                                  # every one of the eight outputs belongs to MAIN now
+            broken = list(fx.MAIN_ROUTING)
+            broken[index] = 8
+            self.assertIsNone(matrix.active_preset(tuple(broken)), f"output {index + 1} wrong")
 
-    def test_outputs_outside_the_preset_do_not_decide_which_preset_is_active(self):
-        other = list(fx.MAIN_ROUTING)
-        other[2], other[3], other[6], other[7] = 8, 8, 8, 8
-        self.assertEqual(matrix.active_preset(tuple(other)), "main")
+    def test_outputs_outside_a_preset_do_not_decide_which_preset_is_active(self):
+        # No shipped preset leaves an output out any more, so the rule is proved with a small preset of its own.
+        small = matrix.Preset("main", "MAIN SERVER", "NORMAL OPERATION", ((2, (1, 2)),))
+        with mock.patch.dict(matrix.PRESETS, {"main": small}):
+            self.assertEqual(matrix.active_preset((2, 2, 8, 8, 8, 8, 8, 8)), "main")
+            self.assertIsNone(matrix.active_preset((2, 8, 8, 8, 8, 8, 8, 8)))
 
     def test_nothing_is_active_without_a_reading(self):
         self.assertIsNone(matrix.active_preset(None))
 
-    def test_brightsign_is_active_when_outputs_1_to_6_carry_input_1_whatever_7_and_8_carry(self):
+    def test_brightsign_is_active_only_when_all_eight_outputs_carry_input_1(self):
         self.assertEqual(matrix.active_preset(fx.EVERYTHING_ON_BRIGHTSIGN), "brightsign")
-        self.assertEqual(matrix.active_preset((1, 1, 1, 1, 1, 1, 7, 7)), "brightsign")
-        self.assertIsNone(matrix.active_preset((1, 1, 1, 1, 1, 3, 7, 7)))        # output 6 is part of the emergency now
-        self.assertIsNone(matrix.active_preset((1, 1, 1, 1, 2, 1, 7, 7)))
+        self.assertIsNone(matrix.active_preset((1, 1, 1, 1, 1, 1, 7, 7)))        # outputs 7 and 8 are part of the emergency now (2026-11-24)
+        self.assertIsNone(matrix.active_preset((1, 1, 1, 1, 1, 3, 1, 1)))
+        self.assertIsNone(matrix.active_preset((1, 1, 1, 1, 2, 1, 1, 1)))
 
     def test_a_preset_with_no_outputs_set_is_never_active_and_has_no_differences(self):
         empty = matrix.Preset("brightsign", "BRIGHTSIGN PLAYER", "EMERGENCY OPERATION", (), needs_confirm=True)
@@ -174,29 +188,36 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(matrix.commands_for(empty, fx.LIVE_ROUTING), [])
 
     def test_brightsign_is_one_datagram_so_it_is_applied_in_one_step(self):
-        self.assertEqual(matrix.commands_for(matrix.PRESETS["brightsign"], fx.LIVE_ROUTING), [b"1v1,2,3,4,5,6."])
-        self.assertEqual(matrix.commands_for(matrix.PRESETS["brightsign"], (1, 1, 2, 1, 1, 3, 7, 7)), [b"1v3,6."])
+        self.assertEqual(matrix.commands_for(matrix.PRESETS["brightsign"], fx.LIVE_ROUTING), [b"1v1,2,3,4,5,6,7,8."])
+        self.assertEqual(matrix.commands_for(matrix.PRESETS["brightsign"], (1, 1, 2, 1, 1, 3, 7, 7)), [b"1v3,6,7,8."])
         self.assertEqual(matrix.commands_for(matrix.PRESETS["brightsign"], fx.EVERYTHING_ON_BRIGHTSIGN), [])
 
 
 class SwitchTests(unittest.TestCase):
-    def test_main_from_the_live_routing_sends_only_output_5_and_is_confirmed(self):
+    def test_main_from_the_live_routing_sends_only_the_wrong_outputs_and_is_confirmed(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
         outcome = make_switcher(fake).switch("main")
         self.assertTrue(outcome.ok)
         self.assertEqual(outcome.state, "done")
-        self.assertEqual(fake.sent, ["2v5."])
+        self.assertEqual(fake.sent, ["2v5,7,8.", "1v4."])
         self.assertEqual(outcome.after, fx.MAIN_ROUTING)
         self.assertEqual(outcome.before, fx.LIVE_ROUTING)
         self.assertEqual(outcome.changed_elsewhere, [])
         self.assertEqual(outcome.attempts, 1)
 
-    def test_backup_from_the_live_routing_sends_two_datagrams_and_leaves_other_outputs_alone(self):
+    def test_backup_from_the_live_routing_sends_three_datagrams_and_ends_as_one_whole_routing(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
         outcome = make_switcher(fake).switch("backup")
         self.assertEqual(outcome.state, "done")
-        self.assertEqual(fake.sent, ["7v1,2.", "5v6."])
-        self.assertEqual(tuple(fake.routing), (7, 7, 2, 3, 7, 5, 7, 7))        # outputs 3, 4, 7, 8 are exactly as they were
+        self.assertEqual(fake.sent, ["7v1,2,3.", "5v6.", "1v4."])
+        self.assertEqual(tuple(fake.routing), fx.BACKUP_ROUTING)
+
+    def test_main_from_the_real_reading_of_2026_11_24_moves_only_outputs_3_and_8(self):
+        fake = fx.FakeMatrix(fx.READING_2026_11_24)
+        outcome = make_switcher(fake).switch("main")
+        self.assertEqual(outcome.state, "done")
+        self.assertEqual(fake.sent, ["2v3,8."])
+        self.assertEqual(tuple(fake.routing), fx.MAIN_ROUTING)
 
     def test_a_preset_that_is_already_in_place_sends_nothing(self):
         fake = fx.FakeMatrix(fx.MAIN_ROUTING)
@@ -223,7 +244,7 @@ class SwitchTests(unittest.TestCase):
         outcome = make_switcher(fake).switch("main")
         self.assertEqual(outcome.state, "done")
         self.assertEqual(outcome.attempts, 2)
-        self.assertEqual(fake.sent, ["2v1,2,5.", "3v6.", "2v1,2,5."])
+        self.assertEqual(fake.sent, ["2v1,2,3,5,7,8.", "3v6.", "2v1,2,3,5,7,8."])
 
     def test_a_route_that_never_applies_fails_after_three_tries_and_names_the_output_and_what_the_matrix_says(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
@@ -232,8 +253,8 @@ class SwitchTests(unittest.TestCase):
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.state, "failed")
         self.assertEqual(outcome.attempts, 3)
-        self.assertEqual(fake.sent, ["2v5.", "2v5.", "2v5."])
-        self.assertEqual(outcome.failed_outputs, [{"output": 5, "wanted": 2, "got": 7}])
+        self.assertEqual(fake.sent, ["2v5,7,8.", "1v4."] * 3)
+        self.assertEqual(outcome.failed_outputs, [{"output": 4, "wanted": 1, "got": 3}, {"output": 5, "wanted": 2, "got": 7}, {"output": 7, "wanted": 2, "got": 7}, {"output": 8, "wanted": 2, "got": 7}])
         self.assertTrue(outcome.restored)                                   # nothing had changed, so the earlier routing is in place
         self.assertEqual(outcome.after, fx.LIVE_ROUTING)
         self.assertIn("output 5", outcome.message)
@@ -243,7 +264,7 @@ class SwitchTests(unittest.TestCase):
         fake.ignore = lambda text: text == "3v6."
         outcome = make_switcher(fake).switch("main")
         self.assertEqual(outcome.state, "failed")
-        self.assertEqual(fake.sent, ["2v1,2,5.", "3v6.", "3v6.", "3v6.", "1v1,2,5."])
+        self.assertEqual(fake.sent, ["2v1,2,3,5,7,8.", "3v6.", "3v6.", "3v6.", "1v1,2,3,5,7,8."])
         self.assertEqual(outcome.failed_outputs, [{"output": 6, "wanted": 3, "got": 1}])
         self.assertTrue(outcome.restored)
         self.assertEqual(outcome.after, fx.EVERYTHING_ON_BRIGHTSIGN)
@@ -255,7 +276,7 @@ class SwitchTests(unittest.TestCase):
         outcome = make_switcher(fake).switch("main")
         self.assertEqual(outcome.state, "failed")
         self.assertFalse(outcome.restored)
-        self.assertEqual(outcome.after, (2, 2, 1, 1, 2, 1, 1, 1))
+        self.assertEqual(outcome.after, (2, 2, 2, 1, 2, 1, 2, 2))
         self.assertIn("could NOT be put back", outcome.message)
 
     def test_an_output_whose_earlier_input_is_unknown_cannot_be_restored_and_is_listed(self):
@@ -271,7 +292,7 @@ class SwitchTests(unittest.TestCase):
         fake.fail_sends = 1                                                  # the first datagram cannot be sent (EPERM from a firewall rule, ENETUNREACH ...)
         outcome = make_switcher(fake).switch("main")
         self.assertEqual((outcome.state, outcome.attempts), ("done", 2))
-        self.assertEqual(fake.sent, ["2v1,2,5.", "3v6.", "2v1,2,5."])
+        self.assertEqual(fake.sent, ["2v1,2,3,5,7,8.", "3v6.", "2v1,2,3,5,7,8."])
 
     def test_when_no_send_ever_works_it_fails_cleanly_with_the_earlier_routing_in_place(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
@@ -294,7 +315,7 @@ class SwitchTests(unittest.TestCase):
         fake.after_send = lambda text: (_ for _ in ()).throw(RuntimeError("boom")) if text == "3v6." else None
         outcome = make_switcher(fake).switch("main")
         self.assertEqual((outcome.ok, outcome.state), (False, "unverified"))
-        self.assertEqual(outcome.sent, ["2v1,2,5.", "3v6."])
+        self.assertEqual(outcome.sent, ["2v1,2,3,5,7,8.", "3v6."])
         self.assertIn("not confirmed", outcome.message)
 
     def test_a_matrix_that_stops_answering_after_the_send_is_unverified_and_nothing_is_claimed(self):
@@ -304,13 +325,15 @@ class SwitchTests(unittest.TestCase):
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.state, "unverified")
         self.assertIsNone(outcome.after)
-        self.assertEqual(fake.sent, ["2v5."])                                # no blind resend and no blind rollback
+        self.assertEqual(fake.sent, ["2v5,7,8.", "1v4."])                    # no blind resend and no blind rollback
         self.assertIn("not confirmed", outcome.message)
 
     def test_an_untouched_output_changed_by_someone_else_is_reported_but_is_not_a_failure(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
         fake.after_send = lambda text: fake.routing.__setitem__(7, 1)         # someone uses the manufacturer's Control Panel on output 8 meanwhile
-        outcome = make_switcher(fake).switch("main")
+        small = matrix.Preset("main", "MAIN SERVER", "NORMAL OPERATION", ((2, (5,)),))       # MAIN owns all eight outputs now, so a small preset leaves output 8 untouched
+        with mock.patch.dict(matrix.PRESETS, {"main": small}):
+            outcome = make_switcher(fake).switch("main")
         self.assertEqual(outcome.state, "done")
         self.assertEqual(outcome.changed_elsewhere, [{"output": 8, "was": 7, "now": 1}])
         self.assertIn("output 8", outcome.message)                           # the operator is told, not only the data
@@ -325,28 +348,28 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(outcome.state, "not_configured")
         self.assertEqual((fake.sent, fake.reads), ([], 0))
 
-    def test_brightsign_from_the_live_routing_is_one_datagram_and_leaves_outputs_7_and_8_alone(self):
+    def test_brightsign_from_the_live_routing_is_one_datagram_for_all_eight_outputs(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
         outcome = make_switcher(fake).switch("brightsign")
         self.assertEqual(outcome.state, "done")
-        self.assertEqual(fake.sent, ["1v1,2,3,4,5,6."])
-        self.assertEqual(tuple(fake.routing), (1, 1, 1, 1, 1, 1, 7, 7))
+        self.assertEqual(fake.sent, ["1v1,2,3,4,5,6,7,8."])
+        self.assertEqual(tuple(fake.routing), fx.EVERYTHING_ON_BRIGHTSIGN)
         self.assertEqual(make_switcher(fake).status()["active"], "brightsign")
 
-    def test_a_brightsign_that_does_not_take_is_rolled_back_on_outputs_1_to_6_only(self):
+    def test_a_brightsign_that_does_not_take_is_rolled_back_on_all_eight_outputs(self):
         fake = fx.FakeMatrix(fx.LIVE_ROUTING)
         fake.ignore = lambda text: text.startswith("1v1")                      # the matrix ignores the emergency datagram
         outcome = make_switcher(fake).switch("brightsign")
         self.assertEqual(outcome.state, "failed")
         self.assertTrue(outcome.restored)
-        self.assertEqual(sorted(item["output"] for item in outcome.failed_outputs), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(sorted(item["output"] for item in outcome.failed_outputs), [1, 2, 3, 4, 5, 6, 7, 8])
         self.assertEqual(tuple(fake.routing), fx.LIVE_ROUTING)
 
-    def test_main_after_an_emergency_does_exactly_what_was_written_and_leaves_outputs_3_and_4_on_brightsign(self):
+    def test_main_after_an_emergency_puts_the_whole_routing_back_and_keeps_outputs_4_and_8_on_brightsign(self):
         fake = fx.FakeMatrix(fx.EVERYTHING_ON_BRIGHTSIGN)
         outcome = make_switcher(fake).switch("main")
         self.assertEqual(outcome.state, "done")
-        self.assertEqual(tuple(fake.routing), (2, 2, 1, 1, 2, 3, 1, 1))
+        self.assertEqual(tuple(fake.routing), fx.MAIN_ROUTING)
 
     def test_an_unknown_preset_is_refused(self):
         for bad in ("nope", "", "MAIN", None, 3, "all"):
@@ -427,15 +450,65 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(view["outputs"][3], {"output": 4, "input": 3, "input_name": "Main Server Caribbean"})
         self.assertEqual(view["outputs"][7]["input_name"], "Backup Server USA")
         main = next(item for item in view["presets"] if item["key"] == "main")
-        self.assertEqual((main["active"], main["differs"], main["configured"]), (False, [5], True))
+        self.assertEqual((main["active"], main["differs"], main["configured"]), (False, [4, 5, 7, 8], True))
         brightsign = next(item for item in view["presets"] if item["key"] == "brightsign")
-        self.assertEqual((brightsign["active"], brightsign["configured"], brightsign["needs_confirm"], brightsign["differs"]), (False, True, True, [1, 2, 3, 4, 5, 6]))
-        self.assertEqual(brightsign["routes"], [{"input": 1, "input_name": "BrightSign Player", "outputs": [1, 2, 3, 4, 5, 6]}])
+        self.assertEqual((brightsign["active"], brightsign["configured"], brightsign["needs_confirm"], brightsign["differs"]), (False, True, True, [1, 2, 3, 4, 5, 6, 7, 8]))
+        self.assertEqual(brightsign["routes"], [{"input": 1, "input_name": "BrightSign LS425 Player", "outputs": [1, 2, 3, 4, 5, 6, 7, 8]}])
 
-    def test_an_input_nobody_named_is_shown_by_its_number_and_an_unreadable_value_as_unknown(self):
-        rows = matrix.output_rows((4, 255, 0, 3, 7, 3, 7, 7))
-        self.assertEqual(rows[0]["input_name"], "Input 4")
+    def test_an_input_nobody_named_is_called_blank_and_an_unreadable_value_unknown(self):
+        rows = matrix.output_rows((6, 255, 0, 3, 7, 3, 7, 7))
+        self.assertEqual(rows[0]["input_name"], "BLANK")
         self.assertEqual(rows[1]["input_name"], "unknown")
+
+    def test_the_input_table_lists_all_eight_inputs_by_his_names_with_the_rest_blank(self):
+        rows = matrix.input_rows(fx.MAIN_ROUTING)
+        self.assertEqual([row["input"] for row in rows], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([row["name"] for row in rows], ["BrightSign LS425 Player", "Main Server USA", "Main Server Caribbean", "ZowieBox-SDI Encoder/Decoder", "Backup Server Caribbean", "BLANK", "Backup Server USA", "BLANK"])
+
+    def test_each_input_lists_the_outputs_that_carry_it_in_the_reading(self):
+        rows = {row["input"]: row["outputs"] for row in matrix.input_rows(fx.MAIN_ROUTING)}       # outputs 1..8 <- (2, 2, 2, 1, 2, 3, 2, 2)
+        self.assertEqual(rows[2], [1, 2, 3, 5, 7, 8])
+        self.assertEqual(rows[3], [6])
+        self.assertEqual(rows[1], [4])
+        self.assertEqual(rows[7], [])                                                              # plugged in but feeding nothing now is an empty list ...
+
+    def test_without_a_reading_the_outputs_of_every_input_are_unknown_never_empty(self):
+        for row in matrix.input_rows(None):
+            self.assertIsNone(row["outputs"])                                                      # ... while no reading at all is None: the page says unknown, never "nothing now"
+
+    def test_the_output_assignments_are_his_table_for_all_eight_outputs(self):
+        rows = matrix.output_assignments()
+        self.assertEqual([row["output"] for row in rows], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([(row["destination"], row["address"]) for row in rows],
+                         [("Site C + Roku Encoder", "192.168.7.166")] * 4 + [("Roku Backup Encoder", "192.168.7.168"), ("Encoder Site A", "192.168.7.167"), ("Encoder USA Backup", "192.168.7.169"), ("ZowieBox-SDI Encoder/Decoder", "192.168.7.165")])
+        self.assertEqual(rows[0]["target"], "USA Stream to Zixi to Site C (udp://@224.1.1.1:5005)")
+        self.assertEqual(rows[1]["target"], "USA Stream to Zixi to Site C (udp://@224.1.1.1:5004)")
+        self.assertEqual(rows[2]["target"], "USA Stream to Roku")             # 2026-11-24: input 3 of the 4-in-1 is now the Roku USA stream, fed by MAIN (input 2) and BACKUP (input 7)
+        self.assertEqual((rows[3]["target"], rows[6]["target"], rows[7]["target"]), ("", "", ""))      # he named no stream: nothing is invented
+        self.assertEqual((rows[4]["target"], rows[5]["target"]), ("USA Stream to Castr (ROKU)", "Caribbean Stream to Castr (ROKU)"))
+
+    def test_the_two_zixi_outputs_name_the_same_two_streams_the_site_c_monitor_watches(self):
+        site_c = importlib.import_module("app.site_c_feed")
+        wanted = {f"udp://@224.1.1.1:{port}" for port in site_c.STREAM_ROLES}                  # the encoder's multicast group (the unpublished design notes) and the two ports the monitor watches
+        named = {row["target"].split("(")[1].rstrip(")") for row in matrix.output_assignments()[:2]}
+        self.assertEqual(named, wanted)
+
+    def test_the_assignments_are_what_is_wired_so_they_are_in_every_view_whether_or_not_the_matrix_answered(self):
+        fake = fx.FakeMatrix(fx.MAIN_ROUTING)
+        switcher = make_switcher(fake)
+        online = switcher.status()["assignments"]
+        fake.offline = True
+        switcher.test_clock["now"] += 10
+        self.assertEqual(switcher.status()["assignments"], online)
+        self.assertEqual(len(online), 8)
+
+    def test_the_status_view_carries_the_input_table_and_an_unreachable_matrix_shows_it_as_unknown(self):
+        fake = fx.FakeMatrix(fx.MAIN_ROUTING)
+        switcher = make_switcher(fake)
+        self.assertEqual([row["name"] for row in switcher.status()["inputs"]][:3], ["BrightSign LS425 Player", "Main Server USA", "Main Server Caribbean"])
+        fake.offline = True
+        switcher.test_clock["now"] += 10
+        self.assertTrue(all(row["outputs"] is None for row in switcher.status()["inputs"]))
 
     def test_the_active_preset_comes_only_from_a_reading(self):
         self.assertEqual(make_switcher(fx.FakeMatrix(fx.MAIN_ROUTING)).status()["active"], "main")
@@ -584,7 +657,7 @@ class UdpLinkTests(unittest.TestCase):
         switcher = matrix.Switcher(self.link, sleep=lambda seconds: None)
         outcome = switcher.switch("backup")
         self.assertEqual(outcome.state, "done")
-        self.assertEqual(self.standin.routing, [7, 7, 2, 3, 7, 5, 7, 7])
+        self.assertEqual(self.standin.routing, list(fx.BACKUP_ROUTING))        # BACKUP is a whole routing now: [7, 7, 7, 1, 7, 5, 7, 1]
 
 
 class SettingsTests(unittest.TestCase):

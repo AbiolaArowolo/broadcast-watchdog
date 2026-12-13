@@ -1,4 +1,4 @@
-# Dependabot version updates (free on a private repository). Security ALERTS and security UPDATES are separate switches in the repository's settings. Every update arrives as a pull request that CI must pass before anyone merges it, and the listener's
+# Dependabot version updates (free on a private repository). Security ALERTS and security UPDATES are separate switches in the repository's settings. Every update arrives as a pull request. CI runs on those (a pull request opened by Dependabot is one of the three things that start it, see ci.yml), and nobody merges one before CI and `python ops/run_all_tests.py` have passed; the listener's
 # own lock (requirements.txt) is regenerated from requirements.in, never edited by hand.
 version: 2
 updates:

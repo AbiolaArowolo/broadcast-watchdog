@@ -468,9 +468,10 @@ class AppSignInLinkTests(StaffWiring):
 
     def test_a_visitor_who_is_not_signed_in_is_offered_the_staff_address(self):
         shown = listener._with_super_link(self.PAGE, greq())
-        self.assertIn('<a class="staff-link" href="/control/login">Sign in</a>', shown)
         self.assertIn(f'<a class="staff-link" href="{self.DEFAULT}">Staff sign in</a>', shown)
-        self.assertLess(shown.index("/control/login"), shown.index(self.DEFAULT))
+        self.assertIn('<a class="wd-support" href="/control/login">Support</a>', shown)               # the plain Sign in became a quiet Support link at the foot (2026-11-17)
+        self.assertNotIn('<a class="staff-link" href="/control/login">', shown)
+        self.assertLess(shown.index(self.DEFAULT), shown.index("/control/login"))
 
     def test_nobody_who_is_already_signed_in_is_offered_it(self):
         for shown in (listener._with_super_link(self.PAGE, greq(cookie=self.super_cookie()), None), listener._with_super_link(self.PAGE, greq(), "Ada")):
@@ -770,7 +771,7 @@ class StaffActionTests(StaffWiring):
         self.assertEqual(self.failures()[fid]["people"], ["kemi"])
         self.assertEqual(self.act(self.cookie, {"action": "done", "fid": fid, "note": "mine?"}).status_code, 400)
         theirs = self.staff_cookie("kemi")
-        self.assertEqual(self.act(theirs, {"action": "done", "fid": fid, "note": "restarted"}).status_code, 200)
+        self.assertEqual(self.act(theirs, {"action": "done", "fid": fid, "note": "restarted", "cause": "player_stopped", "fix": "restarted_player"}).status_code, 200)
         self.assertEqual(self.failures()[fid]["done"]["by"], "kemi")
 
     def test_staff_cannot_use_the_super_users_actions_through_their_own_door(self):
@@ -937,6 +938,124 @@ class AcknowledgeWiringTests(StaffWiring):
         self.assertEqual(self.kinds().count("failure_acknowledged"), 1)
 
 
+class IncidentReportWiringTests(StaffWiring):
+    """The super user's incident reports (his request, 2026-11-16): the clip that was playing is kept with the failure, and /control/panel/reports shows it with what staff wrote."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("ada")
+        self.ada = self.staff_cookie("ada")
+
+    def playing(self, title, studio="MAIN-USA", cause="Process Missing"):
+        endpoint = self.real_playout(studio, cause)
+        endpoint["now_playing"] = {"title": title, "detail": "Reported by heartbeat"}
+        return endpoint
+
+    def reports(self, cookie=None, days=30):
+        reply = run(listener.control_panel_reports(greq(cookie=cookie if cookie is not None else self.super_cookie()), days))
+        return reply
+
+    def test_a_red_alarm_keeps_the_clip_that_was_playing(self):
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        self.assertEqual([f["clips"] for f in self.failures().values()], [["Evening News.mp4"]])
+
+    def test_a_playout_that_reported_no_clip_leaves_it_unrecorded_never_a_made_up_title(self):
+        for title in ("Not reported by sender", "  ", "-", None, 7):
+            run(listener._staff_note_failure({**self.playing("x"), "now_playing": {"title": title}}))
+        self.assertTrue(all(f["clips"] == [] for f in self.failures().values()))
+        run(listener._staff_note_failure({**self.real_playout("MAIN-Caribbean"), "now_playing": None}))
+        run(listener._staff_note_failure(self.real_playout("BACKUP-USA")))                       # no now_playing block at all
+        self.assertEqual(sorted(f["studio"] for f in self.failures().values()), ["BACKUP-USA", "MAIN-Caribbean", "MAIN-USA"])      # the failures exist, so "no clips" is not an empty loop
+        self.assertTrue(all(f["clips"] == [] for f in self.failures().values()))
+
+    def test_a_second_alarm_of_the_same_failure_adds_its_own_clip(self):
+        run(listener._send_red_alarm(self.playing("First.mp4")))
+        run(listener._send_red_alarm(self.playing("Second.mp4", cause="Off Air")))
+        self.assertEqual([f["clips"] for f in self.failures().values()], [["First.mp4", "Second.mp4"]])
+
+    def test_the_report_shows_the_clip_who_held_it_who_was_on_it_and_what_they_wrote(self):
+        self.act(self.ada, {"action": "start_shift"})
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        fid = next(iter(self.failures()))
+        self.act(self.ada, {"action": "acknowledge", "fid": fid})
+        self.act(self.ada, {"action": "done", "fid": fid, "note": "Restarted the player.", "cause": "player_stopped", "fix": "restarted_player"})
+        reply = self.reports()
+        self.assertEqual(reply.status_code, 200)
+        report = reply.content["reports"][0]
+        self.assertEqual((reply.content["open"], reply.content["done"]), (0, 1))
+        self.assertEqual((report["playout"], report["cause"], report["clips"], report["assigned"]), ("MAIN - USA", "Process Missing", ["Evening News.mp4"], ["Ada"]))
+        self.assertEqual([item["display"] for item in report["on_it"]], ["Ada"])
+        self.assertEqual((report["done"]["by"], report["done"]["note"]), ("Ada", "Restarted the player."))
+        self.assertEqual((report["done"]["cause"], report["done"]["fix"]), ("The player stopped or crashed", "Restarted the player"))          # the lists' own words, not the stored keys
+
+    def test_a_staff_person_cannot_finish_without_answering_the_form_and_the_reply_says_what_to_choose(self):
+        self.act(self.ada, {"action": "start_shift"})
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        fid = next(iter(self.failures()))
+        for payload, sentence in (({"note": "x"}, "Choose what the cause was."), ({"note": "x", "cause": "player_stopped"}, "Choose what you did."),
+                                  ({"note": "x", "fix": "restarted_player"}, "Choose what the cause was."), ({"note": "x", "cause": "bogus", "fix": "restarted_player"}, "not one of the choices"),
+                                  ({"note": "", "cause": "other", "fix": "restarted_player"}, "write what happened")):
+            reply = self.act(self.ada, {"action": "done", "fid": fid, **payload})
+            self.assertEqual(reply.status_code, 400, payload)
+            self.assertIn(sentence, reply.content["error"], payload)
+        self.assertIsNone(self.failures()[fid]["done"])
+        self.assertEqual(self.reports().content["open"], 1)
+
+    def test_the_super_user_can_finish_with_or_without_the_answers(self):
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        fid = next(iter(self.failures()))
+        self.assertEqual(self.panel({"action": "done", "fid": fid, "note": "seen on the picture", "cause": "false_alarm"}).status_code, 200)
+        done = self.reports().content["reports"][0]["done"]
+        self.assertEqual((done["by"], done["cause"], done["fix"]), ("super", "False alarm (nothing was wrong)", None))
+
+    def test_only_the_super_user_can_read_the_reports(self):
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        for cookie in ("", self.ada):
+            reply = run(listener.control_panel_reports(greq(cookie=cookie or None), 30))
+            self.assertEqual(reply.status_code, 401, repr(cookie))
+            self.assertNotIn("Evening News", json.dumps(reply.content))
+        self.assertEqual(self.reports().status_code, 200)
+
+    def test_a_staff_cookie_on_the_staff_door_is_still_not_the_super_user(self):
+        reply = run(listener.control_panel_reports(greq(cookie=self.ada, door=DOOR), 30))
+        self.assertEqual(reply.status_code, 401)
+
+    def test_the_answer_is_never_cached_and_carries_no_secret(self):
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        reply = self.reports()
+        self.assertEqual(reply.headers.get("Cache-Control"), "no-store")
+        text = json.dumps(reply.content)
+        for needle in ("scrypt", "password", "hash", "\"ada\""):
+            self.assertNotIn(needle, text)
+
+    def test_the_days_asked_for_decide_what_is_shown(self):
+        run(listener._send_red_alarm(self.playing("Evening News.mp4")))
+        self.assertEqual(self.reports(days=7).content["days"], 7)
+        self.assertEqual(self.reports(days=100000).content["days"], staff.REPORTS_DAYS_MAX)
+        self.assertEqual(self.reports(days=1).content["total"], 1)
+
+    def test_a_broken_clip_can_never_stop_the_red_mail_or_the_failure(self):
+        listener_clip = listener._clip_of_endpoint
+        try:
+            listener._clip_of_endpoint = lambda endpoint: (_ for _ in ()).throw(RuntimeError("boom"))
+            run(listener._send_red_alarm(self.playing("x.mp4")))
+        finally:
+            listener._clip_of_endpoint = listener_clip
+        self.assertEqual(self.red_mails, ["MAIN - USA"])                         # the mail went out before the record was even tried
+
+    def test_the_clip_helper_never_raises_on_odd_input(self):
+        for odd in ({}, {"now_playing": "text"}, {"now_playing": []}, {"now_playing": {"title": ["a"]}}, {"now_playing": {"title": "  A.mp4  "}}):
+            listener._clip_of_endpoint(odd)
+        self.assertEqual(listener._clip_of_endpoint({"now_playing": {"title": "  A.mp4  "}}), "A.mp4")
+        self.assertIsNone(listener._clip_of_endpoint({"now_playing": {"title": "Not reported by sender"}}))
+
+    def test_an_old_node_that_knows_no_clip_key_would_refuse_the_row_which_is_why_the_standby_goes_first(self):
+        row = staff.failure_row({"failures": {}}, "MAIN-USA", "Off Air", "MAIN - USA", datetime.now(timezone.utc), "CORE", "abcd1234", clip="A.mp4")
+        self.assertIsNone(staff.row_problem(row))
+        old_shape = {**row, "data": {key: value for key, value in row["data"].items() if key != "clip"}}
+        self.assertIsNone(staff.row_problem(old_shape))                         # a node updated later still accepts every row that has no clip
+
+
 class FailureHookTests(StaffWiring):
     def test_a_red_alarm_sends_the_mail_and_opens_a_failure(self):
         run(listener._send_red_alarm(self.endpoint("SITE-A", "Silence > 60s")))
@@ -1075,7 +1194,7 @@ class PublicRosterTests(StaffWiring):
         self.assertIn('href="/staff"', shown)
         self.assertIn("O&#x27;Brien", shown)
         self.assertNotIn("O'Brien", shown)
-        self.assertIn("Sign in", listener._with_super_link(page, greq()))
+        self.assertIn("Support", listener._with_super_link(page, greq()))
         self.assertIn("Control panel", listener._with_super_link(page, greq(cookie=self.super_cookie()), "Ada"))
 
     def test_the_dashboard_page_greets_a_signed_in_staff_person(self):

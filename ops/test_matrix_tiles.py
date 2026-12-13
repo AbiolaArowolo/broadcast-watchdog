@@ -1,6 +1,6 @@
 # File:         test_matrix_tiles.py
 # Purpose:      Tests of the three MATRIX SOURCE TILES on the main dashboard (core-listener/app/matrix_pages.py as put into dashboard.py): the three counters that were taken out are gone, the
-#               tiles sit directly above the Site C ZIXI Feed card, everyone SEES them, and they only WORK for the super user on the staff door of the standby. Anyone else can click
+#               tiles sit directly above the Zixi Feed card, everyone SEES them, and they only WORK for the super user on the staff door of the standby. Anyone else can click
 #               and nothing happens: no request, no message, no warning. The tiles' real script is run in Node against a fake page and a fake server.
 # Inputs:       None (a fake document, a fake fetch, status views made by the real matrix.Switcher over a fake matrix). Nothing leaves this machine.
 # Outputs:      Printed unittest results; exit code 1 if anything fails.
@@ -8,7 +8,7 @@
 """Run: python ops/test_matrix_tiles.py
 
 What is proven here, in plain words (the unpublished design notes section 10): the dashboard shows Playouts healthy, Since last critical alarm and Critical alarms 24 h, and no longer Active alarms, Events
-24 h or Heartbeats per minute; three matrix tiles (MAIN PC, BACKUP PC, BRIGHTSIGN PLAYER) sit right above the Site C ZIXI Feed card; a visitor who is not the signed-in super user on the
+24 h or Heartbeats per minute; three matrix tiles (MAIN SERVER, BACKUP SERVER, BRIGHTSIGN PLAYER) sit right above the Zixi Feed card; a visitor who is not the signed-in super user on the
 staff door sees the tiles but a click does nothing at all and nothing is said; the super user on the door sees the live state, can press, and the emergency tile asks first.
 """
 import importlib
@@ -135,12 +135,14 @@ class PageTests(unittest.TestCase):
         tiles, site_c = PAGE.index('id="matrix-tiles"'), PAGE.index('id="vz-panel"')
         aside_end = PAGE.index("</aside>", PAGE.index('id="vitals"')) + len("</aside>")
         self.assertEqual(" ".join(PAGE[aside_end:tiles].split()), "</section> <section", "the tiles come straight after the overview section closes")
-        self.assertEqual(" ".join(PAGE[PAGE.index("</section>", tiles) + len("</section>"):site_c].split()), "<details", "nothing sits between the tiles and the Site C card")
+        between = " ".join(PAGE[PAGE.index("</section>", tiles) + len("</section>"):site_c].split())
+        self.assertTrue(between.startswith('<details id="enc-panel"') and between.endswith("</details> <details"), "only the Encoders card sits between the tiles and the Site C card (his request, 2026-11-17)")
+        self.assertEqual(between.count("<details"), 2)
 
     def test_there_are_exactly_three_tiles_for_the_three_presets_each_a_real_button_inert_until_proven(self):
         section = PAGE[PAGE.index('id="matrix-tiles"'):PAGE.index('id="vz-panel"')]
         self.assertEqual(section.count("<button"), 3)
-        for key, title in (("main", "MAIN PC"), ("backup", "BACKUP PC"), ("brightsign", "BRIGHTSIGN PLAYER")):
+        for key, title in (("main", "MAIN SERVER"), ("backup", "BACKUP SERVER"), ("brightsign", "BRIGHTSIGN PLAYER")):
             self.assertIn(f'id="mx-tile-{key}"', section)
             self.assertIn(f'data-preset="{key}"', section)
             self.assertIn(title, section)
@@ -159,7 +161,7 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("__MATRIX", PAGE)
 
     def test_the_public_page_holds_no_address_no_wiring_and_no_input_name(self):
-        for needle in ("192.168", "WATCHDOG_MATRIX", "Main Server", "Backup Server", "BrightSign Player", "outputs 1", "1v1"):
+        for needle in ("192.168", "WATCHDOG_MATRIX", "Main Server", "Backup Server", "BrightSign LS425 Player", "outputs 1", "1v1"):
             self.assertNotIn(needle, PAGE, needle)
 
     def test_the_tiles_are_built_with_text_only_and_ask_the_one_endpoint(self):
@@ -212,7 +214,7 @@ class ActiveIsRedTests(unittest.TestCase):
             self.assertIn("var(--orange)", self.body(selector))
 
     def test_the_red_is_never_the_only_signal_the_word_ACTIVE_is_printed_as_well(self):
-        for routing, index in ((fx.MAIN_ROUTING, 0), (fx.BACKUP_ROUTING, 1), ((1, 1, 1, 1, 1, 1, 7, 7), 2)):
+        for routing, index in ((fx.MAIN_ROUTING, 0), (fx.BACKUP_ROUTING, 1), (fx.EVERYTHING_ON_BRIGHTSIGN, 2)):
             with self.subTest(index=index):
                 shown = node([f"responses.push({json.dumps(ok(status_for(routing)))})", "mxTilesStart()", "look()"])[-1]
                 self.assertEqual([("mx-on" in item["cls"]) for item in shown], [position == index for position in range(3)])     # red on the active tile and on no other
@@ -315,7 +317,7 @@ class AuthorisedTests(unittest.TestCase):
         self.assertEqual([item["note"] for item in shown], ["not reached"] * 3)
 
     def test_pressing_main_sends_the_preset_and_confirm_false_to_the_one_endpoint(self):
-        done = ok({"ok": True, "state": "done", "message": "MAIN PC is active.", "status": status_for(fx.MAIN_ROUTING)})
+        done = ok({"ok": True, "state": "done", "message": "MAIN SERVER is active.", "status": status_for(fx.MAIN_ROUTING)})
         out = self.start(status_for(fx.LIVE_ROUTING), ["press('main')", "calls.map(function (c) { return [c.path, c.options.method, c.options.body ? JSON.parse(c.options.body) : null]; })", "confirms.length"], [done])
         self.assertEqual(out[-2][-1], [ENDPOINT, "POST", {"preset": "main", "confirm": False}])
         self.assertEqual(out[-1], 0)
@@ -326,7 +328,7 @@ class AuthorisedTests(unittest.TestCase):
         self.assertIn("Put BRIGHTSIGN PLAYER on air?", out[-1])
 
     def test_the_emergency_tile_after_ok_sends_confirm_true(self):
-        done = ok({"ok": True, "state": "done", "message": "ok", "status": status_for((1, 1, 1, 1, 1, 1, 7, 7))})
+        done = ok({"ok": True, "state": "done", "message": "ok", "status": status_for(fx.EVERYTHING_ON_BRIGHTSIGN)})
         out = self.start(status_for(fx.MAIN_ROUTING), ["press('brightsign')", "JSON.parse(calls[calls.length - 1].options.body)", "look()"], [done])
         self.assertEqual(out[-2], {"preset": "brightsign", "confirm": True})
         self.assertEqual(out[-1][2]["note"], "ACTIVE")
@@ -376,7 +378,7 @@ class AuthorisedTests(unittest.TestCase):
         unreachable = {"status": 200, "data": {"ok": False, "state": "core_unreachable", "message": "may or may not have switched"}}
         out = self.start(status_for(fx.MAIN_ROUTING), ["press('backup'); calls[calls.length - 1].path", "look().map(function (i) { return i.note; })"], [unreachable, "defer"])
         self.assertEqual(out[-2], ENDPOINT + "?fresh=1")
-        self.assertNotIn("ACTIVE", out[-1])                                                  # no green MAIN PC while nobody knows what the matrix shows
+        self.assertNotIn("ACTIVE", out[-1])                                                  # no green MAIN SERVER while nobody knows what the matrix shows
 
     def test_a_poll_never_piles_up_behind_one_that_is_still_running(self):
         out = node(["responses.push('defer'); mxTilesStart(); calls.length", "mxTilesLoad(false); mxTilesLoad(false); calls.length"])

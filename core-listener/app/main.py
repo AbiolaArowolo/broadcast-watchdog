@@ -56,7 +56,6 @@ import urllib.request
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -72,7 +71,7 @@ from app.guard import (STATUS_PER_MINUTE, STREAMS_PER_VISITOR, AuthLog, KeyConfi
 from app.standby import (HealthConfig, HealthInputs, CoreWatch, WatchConfig, assess_health, parse_expect_copies, parse_probe_url, parse_role, standdown_notice,
                          summarize_problems, takeover_notice)
 from app.telemetry import SAMPLE_SECONDS, HeartbeatCounter, SystemSampler, fleet_counters
-from app import control, control_access, control_login, matrix, staff, staff_pages, site_c_feed
+from app import control, control_access, control_login, encoder_feed, encoders, maintenance, matrix, output_check, staff, staff_pages, site_c_feed, zixi_feed, zowie_feed
 
 _ICON_DIR = Path(__file__).resolve().parent / "static_icons"
 _ICONS = {name: (_ICON_DIR / name).read_bytes() for name in
@@ -195,11 +194,16 @@ PLAYER_DOWN_WORDS = ("player_down", "player_not_running", "insta_not_running", "
 
 INTERNAL_STATUS_EVENT_TYPES = {
     "endpoint_critical",
+    "endpoint_recovered",
     "instance_missing",
     "instances_restored",
     "heartbeat_lost",
     "heartbeat_recovered",
     "alert_reset",
+    "maintenance_on",          # a playout switched into or out of maintenance (maintenance.py): a record for the history, never a status
+    "maintenance_off",
+    "output_setting_wrong",    # an output settings difference started or was fixed (output_check.py): shown on the tile and in the incident list, never a status, hold or e-mail
+    "output_setting_fixed",
 }
 
 # The operator view is six playouts, not four machines. These fixed endpoint
@@ -786,6 +790,30 @@ def init_db() -> None:
                 last_email_key TEXT
             )"""
         )
+        # Maintenance mode (maintenance.py): one row per playout that was ever switched, with when it was last changed so the two nodes can agree.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS maintenance (
+                endpoint_id TEXT PRIMARY KEY,
+                on_flag INTEGER NOT NULL,
+                since_utc TEXT,
+                by_name TEXT,
+                changed_utc TEXT NOT NULL
+            )"""
+        )
+        # The output settings check (output_check.py): the last JUDGED state of each playout ('ok' or 'wrong' with its lines), so a restart neither repeats an event nor forgets
+        # one. Unknown readings and maintenance never change it; that is what keeps unknown from ever producing a "fixed" event.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS output_alerts (
+                endpoint_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                lines_json TEXT NOT NULL,
+                changed_utc TEXT NOT NULL
+            )"""
+        )
+        # When the current difference FIRST appeared (his 5-minute rule, output_check.escalation). Kept while it changes into another difference, cleared when it is
+        # fixed, and pushed forward while the playout is in maintenance so the count starts again when maintenance ends. Upgrade path for tables made before it.
+        if "wrong_since_utc" not in [r[1] for r in conn.execute("PRAGMA table_info(output_alerts)").fetchall()]:
+            conn.execute("ALTER TABLE output_alerts ADD COLUMN wrong_since_utc TEXT")
         # The staff section's log: one row per action, never changed or deleted (staff.py explains why). Both nodes keep every row.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS staff_log (
@@ -799,6 +827,7 @@ def init_db() -> None:
         )
         site_c_feed.init_tables(conn)          # the Site C feed monitor's four small tables (the unpublished design notes)
         matrix.init_table(conn)                 # the AV matrix audit log (the unpublished design notes); NOT the events table, which the public dashboard shows
+        encoders.init_table(conn)               # the encoder restart audit log (the unpublished design notes); the same rule
 
 
 # Severities a site's own detector may report. "normal" is intentionally
@@ -901,31 +930,21 @@ def _humanize_json(raw) -> list[tuple[str, str]]:
     return rows
 
 
-LOGO_CID = "clarix-watchdog-logo"
-
-
 def _safe_header(value, limit: int = 200) -> str:
     return " ".join(str(value).replace("\r", " ").replace("\n", " ").split())[:limit]
 
 
 def build_alert_message(subject: str, sender: str, recipient: str, plain: str, html: str) -> MIMEMultipart:
-    """The alert as a multipart/related message: text and HTML alternatives, plus the Bulldog logo
-    attached inline (referenced by the HTML as cid:clarix-watchdog-logo). Inline attachment rather
-    than a web link, because mail apps often block remote images and this works offline too.
-    The small round picture beside an email in an inbox is NOT part of the message; it is the
-    sending account's own profile photo, which only that account can change."""
-    msg = MIMEMultipart("related")
+    """Every listener mail (alarms, notices, control mails, the standby's) as text and HTML alternatives and NOTHING else. His rule, 2026-12-08: no Watchdog
+    mail carries the icon picture any more, because mail apps listed it as an attachment; only the weekly report (an unpublished operations script, its own builder)
+    keeps its logo. The header names the Watchdog in words instead.
+    The small round picture beside an email in an inbox is NOT part of the message; it is the sending account's own profile photo, which only that account can change."""
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = _safe_header(subject)
     msg["From"] = _safe_header(sender)
     msg["To"] = _safe_header(recipient)
-    alternatives = MIMEMultipart("alternative")
-    alternatives.attach(MIMEText(plain, "plain"))
-    alternatives.attach(MIMEText(html, "html"))
-    msg.attach(alternatives)
-    logo = MIMEImage(_ICONS["icon-192.png"], _subtype="png")
-    logo.add_header("Content-ID", f"<{LOGO_CID}>")
-    logo.add_header("Content-Disposition", "inline", filename="clarix-watchdog.png")
-    msg.attach(logo)
+    msg.attach(MIMEText(plain, "plain"))
+    msg.attach(MIMEText(html, "html"))
     return msg
 
 
@@ -946,8 +965,7 @@ def _render_alert_html(source_id: str, kind: str, summary: str, rows: list[tuple
 <html><body style="margin:0;padding:24px;background:#0f0f0f;font-family:-apple-system,Segoe UI,Arial,sans-serif;">
   <div style="max-width:560px;margin:0 auto;background:#1a1a1a;border-radius:10px;overflow:hidden;border:1px solid #2a2a2a;">
     <table role="presentation" style="width:100%;border-collapse:collapse;background:#111827;"><tr>
-      <td style="padding:14px 0 14px 22px;width:52px;"><img src="cid:{LOGO_CID}" width="44" height="44" alt="Clarix Watchdog" style="display:block;border-radius:10px;border:0;"></td>
-      <td style="padding:14px 22px 14px 12px;color:#f5f5f5;font-size:16px;font-weight:700;letter-spacing:0.01em;">Clarix Watchdog<br><span style="color:#8a94a6;font-size:11px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;">Station broadcast monitoring</span></td>
+      <td style="padding:14px 22px;color:#f5f5f5;font-size:16px;font-weight:700;letter-spacing:0.01em;">Clarix Watchdog<br><span style="color:#8a94a6;font-size:11px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;">Station broadcast monitoring</span></td>
     </tr></table>
     <div style="padding:18px 22px 14px;">
       <span style="display:inline-block;background:{color};color:#0f0f0f;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;padding:3px 10px;border-radius:12px;">{safe_kind}</span>
@@ -1080,12 +1098,17 @@ SUPER_EMAIL_TO = os.environ.get("WATCHDOG_SUPER_EMAIL_TO", "").strip()          
 SUPER_PUSH_URL = _checked_web_url("WATCHDOG_SUPER_PUSH_URL", os.environ.get("WATCHDOG_SUPER_PUSH_URL", ""))      # his own private phone-push topic
 CONTROL_NOTICE_TO = os.environ.get("WATCHDOG_CONTROL_NOTICE_TO", "").strip()         # the ONE mailbox told "offline" and "back" (support@client.example)
 CONTROL_NOTICE_SECONDS = _env_int("WATCHDOG_CONTROL_NOTICE_SECONDS", 15, 1, 3600)
-CONTROL_SESSION_SECONDS = 3600
+# His request (2026-11-18): the super user and an admin are signed out after 3 minutes without a touch. The cookie and the token inside it last this long, so the server ends an idle session
+# by itself even if the browser is closed; the control page renews it (POST /control/session/renew) only when a person really touches the page, and sends them to the dashboard when time is up.
+# A staff person's own session (a long shift on the office PC) is a different thing and keeps its length.
+IDLE_SESSION_SECONDS = 180
+CONTROL_SESSION_SECONDS = IDLE_SESSION_SECONDS
 CONTROL_COOKIE = "watchdog_control"
 CONTROL = {"state": control.ControlState(), "problems": (), "session_gen": ""}      # what this node remembers: loaded at start, stored before every change takes effect
 PEER = {"preferred": None}                                       # who the other node says is preferred (from its /health); None = not known
 CONTROL_STORE_KEYS = tuple(control.to_store(control.ControlState()))
-_control_rate = VisitorRate(30)                                  # control requests a minute for each visitor: slows any guessing of the key
+_control_rate = VisitorRate(30)                                  # control requests a minute for each visitor WITHOUT a verified session: slows any guessing of the key
+_control_session_rate = VisitorRate(600)                         # a verified super user or admin session: the control page polls about 40 times a minute, so 30 was shut on him ("too many control requests", 2026-11-23); this only stops a runaway loop
 _notice_warned = {"done": False}
 SUPER_USER = os.environ.get("WATCHDOG_SUPER_USER", "").strip()                       # the super user's sign-in name (his e-mail address)
 SUPER_PASSWORD_HASH = os.environ.get("WATCHDOG_SUPER_PASSWORD_HASH", "").strip()     # a salted scrypt hash (control_login.py); the password itself is stored nowhere
@@ -1103,9 +1126,39 @@ MATRIX_SWITCHER = matrix.Switcher(matrix.UdpLink(MATRIX_SETTINGS.host, MATRIX_SE
 _matrix_rate = VisitorRate(60)       # matrix requests a minute for each visitor: its own allowance, so the card's polling can never use up the 30 a minute the panel's buttons have
 MATRIX_SWITCH_TIMEOUT_SECONDS = 25   # a switch can take about twelve seconds in the worst case (the unpublished design notes); the relay must wait longer than that
 MATRIX_MAIL_WAIT_SECONDS = 3         # the failure mail is waited for at most this long, so a slow mail server can never hold back the answer to a failed press (the mail still goes out)
+
+# ---- Encoder restart (the unpublished design notes) --------------------------------------------------------------------------------------------------------------------
+# Only Core is on the studio network, so only Core holds the encoders' login (WATCHDOG_ENCODER_USER and WATCHDOG_ENCODER_PASSWORD) and only Core talks to them. Without both
+# settings the feature does not exist (404 everywhere). The standby relays the super user's press to Core over the same internal-key channel the matrix uses.
+ENCODER_SETTINGS, _ENCODER_PROBLEMS = encoders.settings_from_environ(os.environ)
+for _problem in _ENCODER_PROBLEMS:
+    logger.error("[main.py::encoder_settings] error | problem=%s", _problem)
+ENCODER_RESTARTER = encoders.Restarter(encoders.HttpLink(), ENCODER_SETTINGS) if ENCODER_SETTINGS and not IS_STANDBY else None
+# The Encoders card on the dashboard (the unpublished design notes): Core reads each encoder's /get_status every few seconds in the background with the SAME login and the SAME switch as the
+# restart buttons, and every dashboard is pushed what was read. The standby is not on the studio network, so it has no feed and sends `encoders: null` (no card).
+ENCODER_FEED = encoder_feed.Feed(encoders.ENCODERS, ENCODER_SETTINGS, encoder_feed.HttpStatusLink()) if ENCODER_SETTINGS and not IS_STANDBY else None
+# The Zixi Feed read directly (the unpublished design notes): Core, on the studio network, signs in to the Zixi Broadcaster that sends the feed to Site C (a Raspberry Pi) and reads its inputs, its
+# outputs and its own health every few seconds, read-only. That reading, not the studio PCs' multicast counting, is the basis of the Zixi Feed's alarm while it can be had (the 45 / 60 second
+# ladder). Without the login (WATCHDOG_ZIXI_USER and WATCHDOG_ZIXI_PASSWORD, Core only) the reader is off and the alarm stays on the PCs' readings, exactly as before.
+ZIXI_SETTINGS, _ZIXI_PROBLEMS = zixi_feed.settings_from_environ(os.environ)
+for _problem in _ZIXI_PROBLEMS:
+    logger.error("[main.py::zixi_settings] error | problem=%s", _problem)
+ZIXI_FEED = zixi_feed.Feed(ZIXI_SETTINGS, zixi_feed.ZixiLink()) if ZIXI_SETTINGS and not IS_STANDBY else None
+ZIXI_BASIS = ZIXI_FEED                    # the standby's relay replaces this below, once the peer helpers exist
+# The ZowieBox SDI, an encoder AND decoder (the unpublished design notes), as one more row of the Encoders card. INFORMATION ONLY (his rule, 2026-12-10: it is not critical broadcast equipment): it shows
+# what the box is doing, always, and it never alarms, never sends mail and never counts in the card's summary or colour. Core reads it (read-only, own login WATCHDOG_ZOWIE_USER and
+# WATCHDOG_ZOWIE_PASSWORD, Core only); the standby shows the row Core hands it inside the encoders block. The row is ALWAYS there (his rule, 2026-12-10): without the login it says NO LOGIN.
+ZOWIE_SETTINGS, _ZOWIE_PROBLEMS = zowie_feed.settings_from_environ(os.environ)
+for _problem in _ZOWIE_PROBLEMS:
+    logger.error("[main.py::zowie_settings] error | problem=%s", _problem)
+ZOWIE_FEED = zowie_feed.Feed(ZOWIE_SETTINGS, zowie_feed.ZowieLink()) if ZOWIE_SETTINGS and not IS_STANDBY else None
+_encoder_rate = VisitorRate(60)      # encoder requests a minute for each visitor: its own allowance, so the card's polling can never use up the panel buttons' 30 a minute
+ENCODER_RESTART_TIMEOUT_SECONDS = 30 # one restart is two short requests (about 12 seconds at the very worst); the relay must wait longer than that
+ENCODER_MAIL_WAIT_SECONDS = 3        # the mail about a restart is waited for at most this long, so a slow mail server never holds back the answer (the mail still goes out)
+ENCODER_VIA = ("standby-site", "core-site", "admin-site", "control-key")
 # The ways a press is said to have arrived. A key holder (the standby relaying) may CLAIM these four; anything else is recorded as control-key. "core-site" is not claimable: only Core
 # itself, having seen a super session on its own address, writes it.
-MATRIX_VIA = ("staff-door", "standby-site", "office-pc", "office-pass", "control-key")
+MATRIX_VIA = ("staff-door", "standby-site", "office-pc", "office-pass", "admin-site", "control-key")
 # The office PC's DOOR PASS (his choice, 2026-11-10; the unpublished design notes section 12): the standby hands a signed 3-day pass to a browser on EVERY answer it gives on the staff door (so the PC
 # showed a listed certificate), whatever the page and whether or not anyone signed in; the pass is shared with the watchdog address through the parent domain of the two addresses, and both
 # nodes accept it as an office PC for the matrix and for nothing else. Every answer at the door renews it, so a PC that uses the door never loses it. WATCHDOG_OFFICE_PASS=off stops it
@@ -1121,7 +1174,8 @@ STAFF_PAGE_LIMIT = 40              # rows in one page when the two nodes copy ro
 STAFF_INGEST_MAX = 60              # rows accepted in one post from the other node
 STAFF_SYNC_SECONDS = 60
 STAFF_SYNC_MAX_PAGES = 50
-STAFF_PANEL_ACTIONS = ("add_person", "reset_password", "disable_person", "delete_person", "start_shift", "finish_shift", "assign", "unassign", "done")
+STAFF_PANEL_ACTIONS = ("add_person", "reset_password", "disable_person", "delete_person", "start_shift", "finish_shift", "assign", "unassign", "done", "make_admin", "make_staff")
+ADMIN_PANEL_ACTIONS = ("start_shift", "finish_shift")          # the only staff buttons an admin has, and only for their own shift
 
 # A staff person's wrong tries are counted against the NAME, not the address (his report of 2026-11-02: the two office PCs share one address, so five slips by one person used to lock every
 # person out for fifteen minutes, the right password included). A name locks for two minutes after five wrong tries in ten; only a very busy address (many names, forty wrong tries) is stopped
@@ -1536,7 +1590,9 @@ async def apply_control_command(payload: dict, notify: bool = True, now=None) ->
     moment = now or datetime.now(timezone.utc)
     state, effects = CONTROL["state"], []
     if "access" in payload:
-        change = control.set_access(state, control.parse_access(payload["access"]), moment, notify)
+        # His rule, 2026-11-23: "do not send an e-mail when I turn off access". Switching access OFF or ON is recorded and shown, and mails NOBODY (not the super user, not the support mailbox), so no
+        # notice is ever queued: the fourth argument (notify) is passed as False whatever the caller said. The preferred-node mail is a different change and is unchanged.
+        change = control.set_access(state, control.parse_access(payload["access"]), moment, False)
         state, effects = change.state, effects + list(change.effects)
     if "preferred" in payload:
         node = control.parse_preferred(payload["preferred"])
@@ -1555,36 +1611,24 @@ async def apply_control_command(payload: dict, notify: bool = True, now=None) ->
 
 
 def _super_user_messages(effects, state) -> list:
-    """What the super user is mailed about a change (every change is announced to him)."""
+    """What the super user is mailed about a change. Access OFF and ON are NOT mailed (his rule, 2026-11-23); a change of the preferred node still is."""
     now = datetime.now(timezone.utc)
     messages = []
-    if "access_off" in effects:
-        messages.append(control.offline_message(state.off_at or now))
-    if "access_on" in effects:
-        messages.append(control.restored_message(state.off_at, state.access_changed_at or now))
     if "preferred_changed" in effects:
         messages.append(control.preference_message(state.preferred, now))
     return messages
 
 
 async def control_notice_step() -> Optional[str]:
-    """Sends the one queued control mail ("offline" or "back"), if any, to the support mailbox only. Returns the kind sent, or None. A mail that fails stays
-    queued and is tried again, so a mail-server outage delays it and never loses it."""
+    """Access changes send no mail any more (his rule, 2026-11-23), so this step never mails. It only CLEARS a notice that was queued before that rule (a node that was switched off, then upgraded,
+    would otherwise send an old "offline" mail the moment it started). Returns None always."""
     state = CONTROL["state"]
     kind = state.pending_notice
     if kind is None:
         return None
-    if not CONTROL_NOTICE_TO:
-        if not _notice_warned["done"]:
-            _notice_warned["done"] = True
-            logger.error("[main.py::control_notice_step] error | a control mail is queued but WATCHDOG_CONTROL_NOTICE_TO is empty, so it cannot be sent")
-        return None
-    now = datetime.now(timezone.utc)
-    message = control.offline_message(state.off_at or now) if kind == control.OFFLINE else control.restored_message(state.off_at, state.access_changed_at or now)
-    if not await asyncio.to_thread(send_plain_mail, message.subject, message.body, CONTROL_NOTICE_TO):
-        return None
-    await _store_control(control.notice_sent(CONTROL["state"], kind))
-    return kind
+    logger.info("[main.py::control_notice_step] decision | action=cleared_without_sending kind=%s reason=access_changes_send_no_mail", kind)
+    await _store_control(control.notice_sent(state, kind))
+    return None
 
 
 async def control_notice_loop() -> None:
@@ -1627,7 +1671,7 @@ def _super_target(signed_in: bool, staff_name: Optional[str] = None) -> tuple:
         return "/control/panel", "Control panel"
     if staff_name:
         return "/staff", html.escape(staff_name)
-    return "/control/login", "Sign in"
+    return "/control/login", "Support"          # his request (2026-11-17): the plain way in is a quiet 'Support' link, not a 'Sign in' button anyone sees first
 
 
 def _super_link(signed_in: bool, staff_name: Optional[str] = None) -> str:
@@ -1639,6 +1683,19 @@ def _super_link(signed_in: bool, staff_name: Optional[str] = None) -> str:
             f'color:#eaf0fa;font:600 12px/1.2 system-ui,sans-serif;text-decoration:none;border:1px solid #3a4b6b">{text}</a>')
 
 
+_SUPPORT_FOOT = ('<style>.wd-foot{margin:0;padding:12px 16px 28px;text-align:center}'
+                 'a.wd-support{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;color:#8e9db3;font:500 12px/1.2 system-ui,sans-serif;text-decoration:none}'
+                 'a.wd-support:hover{color:#eaf0fa}a.wd-support:focus-visible{outline:3px solid #fff;outline-offset:2px}</style>'
+                 '<div class="wd-foot"><a class="wd-support" href="/control/login">Support</a></div>')
+
+
+def _with_support_foot(page: str) -> str:
+    """The quiet 'Support' link, in the flow of the page after everything else (just before </body>). A fixed constant: it carries no secret and no state, and leads only to the sign-in page,
+    which does its own checks."""
+    end = page.rfind("</body>")
+    return page[:end] + _SUPPORT_FOOT + page[end:] if end >= 0 else page + _SUPPORT_FOOT
+
+
 def _with_super_link(page: str, request, staff_name: Optional[str] = None) -> str:
     """The sign-in link in the dashboard's toolbar, in the place the page keeps for it (it looks like the toolbar's buttons, so it is easy to find); on a page with no such place, a small
     pill just before </body>. Nothing is offered where the control phase is off (the door does not exist there): the place is simply emptied."""
@@ -1646,11 +1703,15 @@ def _with_super_link(page: str, request, staff_name: Optional[str] = None) -> st
         return page.replace(STAFF_LINK_MARKER, "")
     signed_in = _control_caller_is_super(request)
     if STAFF_LINK_MARKER in page:
-        href, text = _super_target(signed_in, staff_name)
-        # A visitor who is not signed in as anyone is also shown the way for STAFF: the office PCs' staff address (his request of 2026-11-02, "sign in from the app"). The address is the
-        # operator's setting and was checked to be a plain https address when it was read, and it is escaped again here.
-        staff_way = "" if signed_in or staff_name else f'<a class="staff-link" href="{html.escape(STAFF_URL, quote=True)}">Staff sign in</a>'
-        return page.replace(STAFF_LINK_MARKER, f'<a class="staff-link" href="{href}">{text}</a>{staff_way}')
+        if signed_in or staff_name:
+            href, text = _super_target(signed_in, staff_name)
+            return page.replace(STAFF_LINK_MARKER, f'<a class="staff-link" href="{href}">{text}</a>')
+        # A visitor who is not signed in as anyone is shown the way for STAFF in the toolbar: the office PCs' staff address (his request of 2026-11-02, "sign in from the app"). The address is
+        # the operator's setting and was checked to be a plain https address when it was read, and it is escaped again here. The other way in (the super user and the admins, who sign in
+        # from any device) is NOT in the toolbar any more (his request of 2026-11-17): it is a small 'Support' link at the very foot of the page. Hiding a link is not what protects the
+        # sign-in (the slow hash, the lockouts and the 12 character rule for an admin are); it only stops the page inviting every visitor to try it.
+        staff_way = f'<a class="staff-link" href="{html.escape(STAFF_URL, quote=True)}">Staff sign in</a>'
+        return _with_support_foot(page.replace(STAFF_LINK_MARKER, staff_way))
     link = _super_link(signed_in, staff_name)
     end = page.rfind("</body>")
     return page[:end] + link + page[end:] if end >= 0 else page + link
@@ -1916,18 +1977,144 @@ def _site_c_step_locked(conn, source_id: str, payload: dict, now_dt: datetime) -
     """Stores this heartbeat's reading and judges both streams; returns the alarms to raise or restore once the lock is released. Never raises."""
     try:
         site_c_feed.ingest_locked(conn, source_id, site_c_feed.parse_report(payload.get("site_c_feed")), now_dt, SITE_C_SETTINGS)
-        return site_c_feed.evaluate_locked(conn, now_dt, SITE_C_SETTINGS)
+        return site_c_feed.evaluate_locked(conn, now_dt, SITE_C_SETTINGS, ZIXI_BASIS)
     except Exception as exc:  # noqa: BLE001 -- the Site C monitor must not be able to disturb the heartbeat
         logger.error("[main.py::_site_c_step_locked] error (the heartbeat is not affected): %r", exc)
         return []
 
 
+# The studio PCs (MAIN and BACKUP-SERVER) can reach the encoders and send what they read inside their heartbeat to BOTH servers (field `encoder_status`, the unpublished design notes part 8),
+# so the standby has its own, independent source. Only these named senders may supply readings; the readings are held in memory only and never stored or pushed to a viewer as they are.
+ENCODER_REPORTERS = frozenset(item.strip().upper() for item in os.environ.get("WATCHDOG_ENCODER_REPORTERS", "MAIN,BACKUP-SERVER").split(",") if item.strip())
+ENCODER_REPORTS = encoder_feed.Reports()
+
+
+def _take_encoder_report(source_id: str, payload: dict) -> None:
+    """Takes `encoder_status` OUT of a heartbeat's payload (so it is never stored with the heartbeat and never re-sent to a viewer) and gives it to the reports when the sender is one of the
+    named PCs. A fault here is logged and never reaches the heartbeat: the playouts' monitoring comes first."""
+    raw = payload.pop("encoder_status", None)
+    if raw is None:
+        return
+    try:
+        if source_id.upper() in ENCODER_REPORTERS:
+            ENCODER_REPORTS.ingest(source_id, raw)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[main.py::_take_encoder_report] error (the heartbeat is not affected): %r", exc)
+
+
+def _card_of(source) -> Optional[dict]:
+    if source is None:
+        return None
+    try:
+        return source.snapshot()
+    except Exception as exc:  # noqa: BLE001 -- the card must never be able to break the live frame
+        logger.error("[main.py::_encoders_public] error (status is not affected): %r", exc)
+        return None
+
+
+def _zowie_row(block: Optional[dict]) -> Optional[dict]:
+    """The ZowieBox's row out of an Encoders block (how the standby finds the one Core handed it), or None."""
+    for card in (block or {}).get("encoders", []):
+        if isinstance(card, dict) and card.get("key") == zowie_feed.KEY:
+            return card
+    return None
+
+
+def _core_zowie() -> dict:
+    """Core's row: what its feed reads, or the NO LOGIN row when it has no ZowieBox login (the row is always on the card)."""
+    return _card_of(ZOWIE_FEED) or zowie_feed.placeholder_card("no_login")
+
+
+def _with_zowie(block: Optional[dict], zowie: Optional[dict]) -> Optional[dict]:
+    """Adds the ZowieBox's row to an Encoders block AFTER the block's own summary and level were worked out from the real encoders, so the row never counts in 'n of 4 online' and never colours the
+    card (information only). With no block at all the row stands alone. A block that already has the row is returned as it is."""
+    if zowie is None:
+        return block
+    if block is None:
+        return {"configured": True, "level": "nodata", "summary": "Information only", "updated_at": zowie.get("updated_at"), "poll_s": zowie_feed.POLL_SECONDS, "encoders": [zowie]}
+    if _zowie_row(block) is not None:
+        return block
+    return {**block, "encoders": [*block["encoders"], zowie]}
+
+
+def _encoders_public() -> Optional[dict]:
+    """The Encoders card's block for a live frame or the status answer, or None where there is nothing to show, which draws no card. It only hands over what was already read, so the number of
+    open dashboards never reaches the encoders. Core shows what it reads itself. The standby shows what the studio PCs read; when they say nothing it shows what Core says (the relay). The
+    ZowieBox's row is added last on both: Core reads it, and the standby takes it from Core's block (the studio PCs know nothing of it)."""
+    if not IS_STANDBY:
+        return _with_zowie(_card_of(ENCODER_FEED), _core_zowie())
+    reports = _card_of(ENCODER_REPORTS)
+    relayed = _card_of(ENCODER_RELAY)
+    if reports is not None and any(card["state"] != "unknown" for card in reports["encoders"]):
+        chosen = reports
+    else:
+        chosen = relayed if relayed is not None else reports
+    return _with_zowie(chosen, _zowie_row(relayed) or zowie_feed.placeholder_card("waiting"))      # always a row: waiting, when Core has not handed one over
+
+
+async def encoder_feed_loop(feed=None, pause: float = encoder_feed.POLL_SECONDS, rounds: Optional[int] = None, sleep=None) -> None:
+    """Reads the encoders again and again in the background. A reading that fails is the feed's own business (it counts and says so); even a surprise here is logged and the loop goes on.
+    `feed`, `pause`, `rounds` and `sleep` exist for the tests; the server runs it with none of them."""
+    reader, wait, done = feed or ENCODER_FEED, sleep or asyncio.sleep, 0
+    while rounds is None or done < rounds:
+        began = time.monotonic()
+        try:
+            await asyncio.to_thread(reader.poll_once)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("[main.py::encoder_feed_loop] error (the loop goes on): %r", exc)
+        done += 1
+        await wait(max(0.5, pause - (time.monotonic() - began)) if pause else 0)
+
+
 def _site_c_snapshot(conn, now_dt: datetime) -> dict:
     try:
-        return site_c_feed.snapshot(conn, now_dt, SITE_C_SETTINGS)
+        block = site_c_feed.snapshot(conn, now_dt, SITE_C_SETTINGS, ZIXI_BASIS)
     except Exception as exc:  # noqa: BLE001 -- a broken panel must not break /status or the live stream
         logger.error("[main.py::_site_c_snapshot] error (status is not affected): %r", exc)
         return {"reporting": False, "streams": []}
+    block["zixi"] = _zixi_public()
+    return block
+
+
+def _zixi_public() -> Optional[dict]:
+    """The Zixi block of the Zixi Feed card (the device, its inputs and outputs, the hour), or None where there is no Zixi reader (no login on Core, or an older Core behind the standby).
+    It only hands over what was already read, so the number of open dashboards never reaches the device."""
+    if ZIXI_BASIS is None:
+        return None
+    try:
+        return ZIXI_BASIS.snapshot()
+    except Exception as exc:  # noqa: BLE001 -- the card must never be able to break the live frame
+        logger.error("[main.py::_zixi_public] error (status is not affected): %r", exc)
+        return None
+
+
+async def _site_c_evaluate_now() -> None:
+    """Judges both streams now, between heartbeats, and sends what has to be sent. The Zixi is read every few seconds on its own clock, so the alarm must not wait for a PC's heartbeat
+    (the PCs can be silent, and the 45 / 60 second ladder is counted in seconds). Never raises: the loop that calls it goes on."""
+    now_dt = datetime.now(timezone.utc)
+    async with _db_lock:
+        with db() as conn:
+            actions = site_c_feed.evaluate_locked(conn, now_dt, SITE_C_SETTINGS, ZIXI_BASIS)
+    for item in actions:
+        try:
+            await _site_c_alarm(item)
+        except Exception as exc:  # noqa: BLE001 -- one alarm that cannot be sent must not stop the next
+            logger.error("[main.py::_site_c_evaluate_now] site_c alarm error (the loop goes on): %r", exc)
+
+
+async def zixi_feed_loop(feed=None, pause: float = zixi_feed.POLL_SECONDS, rounds: Optional[int] = None, sleep=None) -> None:
+    """Reads the Zixi again and again in the background (Core reads the device, the standby asks Core) and judges after every reading. A reading that fails is the reader's own business
+    (it counts and says so); even a surprise here is logged and the loop goes on. `feed`, `pause`, `rounds` and `sleep` exist for the tests; the server runs it with none of them."""
+    reader, wait, done = feed or ZIXI_BASIS, sleep or asyncio.sleep, 0
+    while rounds is None or done < rounds:
+        began = time.monotonic()
+        try:
+            await asyncio.to_thread(reader.poll_once)
+            await _site_c_evaluate_now()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("[main.py::zixi_feed_loop] error (the loop goes on): %r", exc)
+        done += 1
+        await wait(max(0.5, pause - (time.monotonic() - began)) if pause else 0)
 
 
 def prune_old_site_c_history(conn, now: datetime) -> int:
@@ -1939,10 +2126,12 @@ async def _site_c_alarm(item: dict) -> None:
     the failure for the staff section, keyed SITE_C-5004 or SITE_C-5005 so it is held, shown and assigned like any other failure. A restore is recorded and noted."""
     stream, cause = item["stream"], item["cause"]
     name = site_c_feed.stream_title(stream)      # "Site C main stream (UDP 5005)": the owner's names, so a mail or a staff failure says which stream it is
-    rows = [("Stream", name), ("Cause", cause)] + [
-        (f"Heard by {w['source']}", f"{w['mbit_per_s']:.2f} Mbit/s, {w['state']}, no packet for {w['idle_seconds']} s (report {w['age_seconds']} s old)") for w in item["witnesses"]]
+    zixi = item.get("via") == "zixi"
+    rows = [("Stream", name), ("Cause", cause), ("Judged by", "the Zixi's own readings" if zixi else "the studio PCs' multicast readings (the Zixi could not be read)")]
+    rows += [(label, text) for label, text in item.get("details", [])] if zixi else []
+    rows += [(f"Heard by {w['source']}", f"{w['mbit_per_s']:.2f} Mbit/s, {w['state']}, no packet for {w['idle_seconds']} s (report {w['age_seconds']} s old)") for w in item["witnesses"]]
     if item["action"] == "raise":
-        await record_event("SITE-C", "site_c_feed_critical", json.dumps({"stream": stream, "kind": item["kind"], "cause": cause, "witnesses": item["witnesses"]}), "critical")
+        await record_event("SITE-C", "site_c_feed_critical", json.dumps({"stream": stream, "kind": item["kind"], "cause": cause, "via": item.get("via", "multicast"), "witnesses": item["witnesses"]}), "critical")
         try:
             await asyncio.to_thread(send_alert_email, name, "CRITICAL", f"{name}: {cause}", rows, cause)
             await asyncio.to_thread(send_push_notice, f"Watchdog: {name} CRITICAL", cause)
@@ -1972,6 +2161,7 @@ async def heartbeat(request: Request) -> JSONResponse:
     _note_route(request, source_id)
     _note_key_generation(request, source_id)
     await _note_primary_report(source_id, payload)
+    _take_encoder_report(source_id, payload)          # the encoder readings leave the payload here: they are not stored with the heartbeat and not pushed to a viewer
 
     # Each source's own natural cadence, not one global assumption -- main's
     # process check runs every ~10s, SITE-B's detector heartbeats every 5
@@ -2130,6 +2320,14 @@ async def reset_alert(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "endpoint_id": endpoint_id})
 
 
+def _scrub_event(event: dict) -> dict:
+    """An event row as it may be shown. A maintenance event written before 2026-11-23 holds the super user's e-mail address in its detail: the address is replaced, nothing else is touched.
+    EVERY reader of the events table that can reach a page goes through this (the newest events, and each machine's latest event)."""
+    if event.get("event_type") in maintenance.EVENT_TYPES:
+        event["detail"] = maintenance.scrub_event_detail(event.get("detail"))
+    return event
+
+
 def _latest_event(conn: sqlite3.Connection, source_id: str) -> Optional[dict]:
     """The single most recent event row for one machine, or None if it has never posted one.
     This is what the dashboard uses to judge a no-instance-model machine (SITE-A, SITE-B) as
@@ -2140,7 +2338,7 @@ def _latest_event(conn: sqlite3.Connection, source_id: str) -> Optional[dict]:
         "WHERE source_id = ? ORDER BY id DESC LIMIT 1",
         (source_id,),
     ).fetchone()
-    return dict(row) if row else None
+    return _scrub_event(dict(row)) if row else None
 
 
 def _sources_snapshot(conn: sqlite3.Connection) -> list[dict]:
@@ -2178,7 +2376,7 @@ def _recent_events_snapshot(conn: sqlite3.Connection, limit: int, source: Option
         ).fetchall()
     else:
         rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [dict(r) for r in rows]
+    return [_scrub_event(dict(r)) for r in rows]
 
 
 def title_case_event(value: str) -> str:
@@ -3035,6 +3233,8 @@ def _apply_hold(endpoint: dict, status: dict, stored: Optional[dict], payload: d
     mean an alarm that never clears. Returns (status, held)."""
     if not endpoint.get("latched") or not isinstance(payload.get("activity_monitor"), dict):
         return status, False
+    if stored and stored.get("root_cause") == output_check.ROOT_CAUSE:
+        return status, False      # an output alarm clears the moment the settings are fixed (his choice, 2026-12-08): engine activity says nothing about it
     if not stored or stored.get("alert_level") != "critical" or status["level"] == "critical":
         return status, False
     if _motion_confirmed(fields):
@@ -3052,7 +3252,8 @@ def _apply_hold(endpoint: dict, status: dict, stored: Optional[dict], payload: d
     }, True
 
 
-def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: list[dict], now: datetime, stored: Optional[dict] = None) -> dict:
+def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: list[dict], now: datetime, stored: Optional[dict] = None,
+                       output_clock: Optional[dict] = None) -> dict:
     payload = _json_obj(source.get("last_payload_json") if source else "")
     instance = _pick_instance(endpoint, payload)
     endpoint_events = _endpoint_events(recent_events, endpoint)
@@ -3067,10 +3268,18 @@ def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: li
     player_state = _source_player_status(endpoint, payload)
     idle_state = _source_idle_status(endpoint, payload, now)
     off_air_state = _off_air_signature(endpoint, endpoint_events, now)
-    status_candidates = (heartbeat, instance_state, player_state, idle_state, off_air_state, advancement_state, event_state)
+    output = _output_check(endpoint, payload, instance)
+    # An output difference is a line beside the status for its first 5 minutes; still unfixed after that it becomes a critical candidate (his rule, 2026-12-08).
+    # Last in the list, so a playout that is already down keeps its own, more urgent cause.
+    output_state = output_check.escalation(output, output_clock, now)
+    status_candidates = (heartbeat, instance_state, player_state, idle_state, off_air_state, advancement_state, event_state, output_state)
     status = next((state for state in status_candidates if state and state["level"] == "critical"), None)
     status = status or next((state for state in status_candidates if state and state["level"] == "warning"), heartbeat)
     status, held = _apply_hold(endpoint, status, stored, payload, instance)
+    maintenance_record = MAINTENANCE.get(endpoint["endpoint_id"])
+    in_maintenance = bool(maintenance_record and maintenance_record.get("on") is True)
+    if in_maintenance:
+        status = maintenance.status(maintenance_record, endpoint["display_name"])      # a playout in maintenance is not watched: a level no alarm path acts on
     now_playing = _now_playing(payload, instance, source, now, _pause_event_open(endpoint_events, now))
     motion_text = _motion_text(endpoint, payload, instance, held)
     diagnostics = [
@@ -3080,6 +3289,7 @@ def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: li
         {"label": "Process IDs", "value": _pid_text(instance, payload)},
         {"label": "Engine state", "value": _engine_text(instance, source, payload)},
         {"label": "Motion", "value": motion_text},
+        {"label": "Output", "value": output_check.diagnostics_value(output)},
         {"label": "Root cause", "value": status["root_cause"]},
     ]
     diagnostics.extend(_advancement_rows(advancement_basis, now))
@@ -3091,10 +3301,12 @@ def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: li
         "status_detail": status["detail"],
         "email_eligible": status.get("email_eligible", True),
         "held": held,
+        "maintenance": ({"since": maintenance_record.get("since")} if in_maintenance else None),      # only when it began: never who (the public page must not carry the super user's address)
         "motion_text": motion_text,
         "last_seen_utc": source.get("last_seen_utc") if source else None,
         "expected_interval_seconds": source.get("expected_interval_seconds") if source else HEARTBEAT_INTERVAL_SECONDS,
         "now_playing": now_playing,
+        "output_check": output,
         "pid_text": _pid_text(instance, payload),
         "engine_state": _engine_text(instance, source, payload),
         "diagnostics": diagnostics,
@@ -3102,13 +3314,121 @@ def _endpoint_snapshot(endpoint: dict, source: Optional[dict], recent_events: li
     }
 
 
-def _endpoint_snapshots(sources: list[dict], recent_events: list[dict], now: datetime, stored: Optional[dict] = None) -> list[dict]:
+def _output_check(endpoint: dict, payload: dict, instance: Optional[dict]) -> dict:
+    """The output settings check for one tile (output_check.py, the unpublished design notes). A feed reads ONLY its own instance's block (never a block at the top of
+    the heartbeat, which would belong to the whole machine); a whole-machine source (SITE-B) reads the top-level one. The other feeds of the same machine are passed
+    along so two channels set to one card show as a clash."""
+    if endpoint["kind"] != "feed":
+        return output_check.judge(endpoint["endpoint_id"], payload.get("output"))
+    block = instance.get("output") if isinstance(instance, dict) else None
+    siblings = []
+    for other in PLAYOUT_ENDPOINTS:
+        if other["kind"] == "feed" and other["source_id"] == endpoint["source_id"] and other["endpoint_id"] != endpoint["endpoint_id"]:
+            other_instance = _pick_instance(other, payload)
+            siblings.append((other["feed_label"], other_instance.get("output") if other_instance else None))
+    return output_check.judge(endpoint["endpoint_id"], block, siblings)
+
+
+def _endpoint_snapshots(sources: list[dict], recent_events: list[dict], now: datetime, stored: Optional[dict] = None,
+                        output_clocks: Optional[dict] = None) -> list[dict]:
     by_source = {source["source_id"]: source for source in sources}
     stored = stored or {}
+    output_clocks = output_clocks or {}
     return [
-        _endpoint_snapshot(endpoint, by_source.get(endpoint["source_id"]), recent_events, now, stored.get(endpoint["endpoint_id"]))
+        _endpoint_snapshot(endpoint, by_source.get(endpoint["source_id"]), recent_events, now, stored.get(endpoint["endpoint_id"]),
+                           output_clocks.get(endpoint["endpoint_id"]))
         for endpoint in PLAYOUT_ENDPOINTS
     ]
+
+
+def _output_clocks(conn: sqlite3.Connection) -> dict[str, dict]:
+    """Each playout whose last output JUDGEMENT is wrong: when that difference first appeared and its stored lines (output_check.escalation reads them).
+    A row stored before the wrong_since column existed counts from its last change, so an old unfixed difference is not given a fresh 5 minutes forever."""
+    clocks = {}
+    for row in conn.execute("SELECT endpoint_id, lines_json, changed_utc, wrong_since_utc FROM output_alerts WHERE state = 'wrong'").fetchall():
+        since = _parse_utc(row["wrong_since_utc"] or row["changed_utc"])
+        if since is not None:
+            clocks[row["endpoint_id"]] = {"since": since, "lines": json.loads(row["lines_json"] or "[]")}
+    return clocks
+
+
+# ---- Maintenance mode (the unpublished design notes) -------------------------------------------------------------------------------------------------------------
+# A playout the super user switched into maintenance is not watched: its status is the level "maintenance", which no alarm path acts on (they all fire on critical). The records live in the
+# database and in this dict (read by every snapshot); the two nodes keep each other's copy current (relay on every switch, and an exchange every 30 s that repairs a missed one).
+MAINTENANCE: dict = {}
+PLAYOUT_IDS = tuple(endpoint["endpoint_id"] for endpoint in PLAYOUT_ENDPOINTS)
+MAINTENANCE_SYNC_SECONDS = 30
+
+
+def _maintenance_rows_locked(conn: sqlite3.Connection) -> dict:
+    rows = {}
+    for row in conn.execute("SELECT endpoint_id, on_flag, since_utc, by_name, changed_utc FROM maintenance").fetchall():
+        if row["endpoint_id"] in PLAYOUT_IDS:
+            rows[row["endpoint_id"]] = {"on": bool(row["on_flag"]), "since": row["since_utc"], "by": row["by_name"], "changed": row["changed_utc"]}
+    return rows
+
+
+def _maintenance_save_locked(conn: sqlite3.Connection, records: dict) -> None:
+    for endpoint_id, record in records.items():
+        conn.execute(
+            """INSERT INTO maintenance (endpoint_id, on_flag, since_utc, by_name, changed_utc) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(endpoint_id) DO UPDATE SET on_flag = excluded.on_flag, since_utc = excluded.since_utc, by_name = excluded.by_name, changed_utc = excluded.changed_utc""",
+            (endpoint_id, 1 if record.get("on") else 0, record.get("since"), record.get("by"), record.get("changed")),
+        )
+
+
+async def _maintenance_load() -> None:
+    async with _db_lock:
+        with db() as conn:
+            loaded = _maintenance_rows_locked(conn)
+    MAINTENANCE.clear()
+    MAINTENANCE.update(loaded)
+
+
+async def _maintenance_change(endpoint_id: str, on: bool, by: str) -> Optional[dict]:
+    """Switches one playout here: the record, its history event, then the live dict. Returns the event, or None when it was already in that state (nothing is logged twice)."""
+    now = datetime.now(timezone.utc)
+    endpoint = next(item for item in PLAYOUT_ENDPOINTS if item["endpoint_id"] == endpoint_id)
+    async with _db_lock:
+        with db() as conn:
+            new, event = maintenance.change(MAINTENANCE, endpoint_id, on, by, now)
+            if event is None:
+                return None
+            _maintenance_save_locked(conn, {endpoint_id: new[endpoint_id]})
+            detail = {"endpoint": endpoint["display_name"], **{key: value for key, value in event.items() if key not in ("type", "at", "endpoint_id")}}
+            _insert_event_locked(conn, event["at"], endpoint["source_id"], event["type"], json.dumps(detail), "info")
+    MAINTENANCE[endpoint_id] = new[endpoint_id]
+    logger.info("[main.py::_maintenance_change] decision | endpoint=%s maintenance=%s by=%s", endpoint_id, "on" if on else "off", maintenance.clean_name(by))
+    return event
+
+
+async def _maintenance_adopt(theirs) -> list:
+    """Takes the other node's newer records (the later change wins). Returns the playout ids whose record changed here."""
+    async with _db_lock:
+        merged, _ = maintenance.merge(MAINTENANCE, theirs, PLAYOUT_IDS)
+        changed = [endpoint_id for endpoint_id in PLAYOUT_IDS if merged.get(endpoint_id) != MAINTENANCE.get(endpoint_id)]
+        if changed:
+            with db() as conn:
+                _maintenance_save_locked(conn, {endpoint_id: merged[endpoint_id] for endpoint_id in changed})
+    for endpoint_id in changed:
+        MAINTENANCE[endpoint_id] = merged[endpoint_id]
+        logger.info("[main.py::_maintenance_adopt] decision | endpoint=%s maintenance=%s from=the_other_node", endpoint_id, "on" if merged[endpoint_id].get("on") else "off")
+    return changed
+
+
+async def maintenance_sync_loop() -> None:
+    """Every 30 s: ask the other node for its records, take its newer ones, and send ours when it is behind. Quiet when both already agree. A node that cannot be reached is simply tried again."""
+    while True:
+        try:
+            status_code, theirs = await asyncio.to_thread(_peer_request, "GET", "/control/maintenance", None, 5)
+            if status_code == 200 and isinstance(theirs, dict):
+                await _maintenance_adopt(theirs.get("records"))
+                _, behind = maintenance.merge(theirs.get("records") if isinstance(theirs.get("records"), dict) else {}, MAINTENANCE, PLAYOUT_IDS)
+                if behind:
+                    await asyncio.to_thread(_peer_request, "POST", "/control/maintenance", {"records": dict(MAINTENANCE)}, 5)
+        except Exception as exc:  # noqa: BLE001 -- a failed exchange is tried again in 30 s; monitoring comes first
+            logger.error("[main.py::maintenance_sync_loop] error | error=%r action=retry", exc)
+        await asyncio.sleep(MAINTENANCE_SYNC_SECONDS)
 
 
 def _stored_alerts(conn: sqlite3.Connection) -> dict[str, dict]:
@@ -3122,9 +3442,50 @@ def _evaluate_and_sync_locked(conn: sqlite3.Connection, now_dt: datetime, now_is
     sources = _sources_snapshot(conn)
     recent_events = _recent_events_snapshot(conn, 50)
     stored = _stored_alerts(conn)
-    endpoints = _endpoint_snapshots(sources, recent_events, now_dt, stored)
+    endpoints = _endpoint_snapshots(sources, recent_events, now_dt, stored, _output_clocks(conn))
     emails = _sync_endpoint_alerts_locked(conn, endpoints, now_iso, stored)
+    _sync_output_alerts_locked(conn, endpoints, now_iso)
     return sources, recent_events, endpoints, emails
+
+
+def _sync_output_alerts_locked(conn: sqlite3.Connection, endpoints: list[dict], now_iso: str) -> None:
+    """The output settings check's events (the unpublished design notes): one orange event when a difference starts (or changes), one green event when it is fixed,
+    nothing while it lasts. Only a JUDGEMENT ('ok' or 'wrong') moves the stored state: an unknown reading (unreadable, or a sender without the block) keeps it, so
+    unknown is never announced as wrong and never as fixed. A playout in maintenance keeps it too, so a difference that starts or ends during maintenance is told
+    when maintenance ends. Nothing here e-mails, pushes or touches a status. It also keeps the 5-minute clock (wrong_since_utc, read back by _output_clocks):
+    set when a difference first appears, kept while it turns into another difference, cleared when fixed, and moved to "now" on every pass in maintenance
+    so the count starts again when maintenance ends. Caller must hold `_db_lock`."""
+    stored = {row["endpoint_id"]: row for row in conn.execute("SELECT endpoint_id, state, lines_json FROM output_alerts").fetchall()}
+    for endpoint in endpoints:
+        check = endpoint.get("output_check") or {}
+        if endpoint.get("maintenance"):
+            conn.execute("UPDATE output_alerts SET wrong_since_utc = ? WHERE endpoint_id = ? AND state = 'wrong'", (now_iso, endpoint["endpoint_id"]))
+            continue
+        if check.get("state") not in ("ok", "wrong"):
+            continue                                          # unknown: neither a new difference nor a fix, and the clock keeps running
+        lines = list(check.get("lines") or [])
+        old = stored.get(endpoint["endpoint_id"])
+        old_state = old["state"] if old else "ok"            # no row yet: nothing was ever announced, which is the same as agreed
+        old_lines = json.loads(old["lines_json"]) if old else []
+        if check["state"] == old_state and lines == old_lines:
+            continue
+        # `endpoint` and `endpoint_id` name this playout only, so _event_matches_endpoint puts the event on its own tile and no other. The message starts with the playout's
+        # name because the incident list names only the machine (MAIN), and MAIN carries two channels.
+        detail = {"endpoint": endpoint["display_name"], "endpoint_id": endpoint["endpoint_id"]}
+        if check["state"] == "wrong":
+            _insert_event_locked(conn, now_iso, endpoint["source_id"], "output_setting_wrong",
+                                 json.dumps({**detail, "message": f"{endpoint['display_name']}: " + "; ".join(lines), "lines": lines}), "warning")
+        elif old_state == "wrong":
+            _insert_event_locked(conn, now_iso, endpoint["source_id"], "output_setting_fixed",
+                                 json.dumps({**detail, "message": f"{endpoint['display_name']}: output settings match the agreed assignment again", "was": old_lines}), "info")
+        conn.execute(
+            """INSERT INTO output_alerts (endpoint_id, state, lines_json, changed_utc, wrong_since_utc) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(endpoint_id) DO UPDATE SET state = excluded.state, lines_json = excluded.lines_json, changed_utc = excluded.changed_utc,
+                 wrong_since_utc = CASE WHEN excluded.state = 'wrong'
+                                        THEN COALESCE(output_alerts.wrong_since_utc, CASE WHEN output_alerts.state = 'wrong' THEN output_alerts.changed_utc END, excluded.wrong_since_utc)
+                                        ELSE NULL END""",
+            (endpoint["endpoint_id"], check["state"], json.dumps(lines), now_iso, now_iso if check["state"] == "wrong" else None),
+        )
 
 
 def _sync_endpoint_alerts_locked(conn: sqlite3.Connection, endpoints: list[dict], now_iso: str, stored: Optional[dict] = None) -> list[dict]:
@@ -3134,6 +3495,15 @@ def _sync_endpoint_alerts_locked(conn: sqlite3.Connection, endpoints: list[dict]
         old = rows.get(endpoint["endpoint_id"])
         email_key = f"{endpoint['endpoint_id']}|{endpoint['status_level']}|{endpoint['root_cause']}"
         changed = not old or old["alert_level"] != endpoint["status_level"] or old["root_cause"] != endpoint["root_cause"]
+        if old and old["alert_level"] == "critical" and endpoint["status_level"] != "critical":
+            # The moment a critical alarm STOPS (his request, 2026-11-16: "when the alarm stopped, from when it started"). One info event per stop, in the same transaction that stores the new
+            # level, so the weekly report can give every alarm its real length instead of guessing from side signals. It never drives a status (INTERNAL_STATUS_EVENT_TYPES) and sends nothing.
+            _insert_event_locked(conn, now_iso, endpoint["source_id"], "endpoint_recovered", json.dumps({
+                "endpoint": endpoint["display_name"],
+                "root_cause": old["root_cause"],
+                "status": endpoint["status_label"],
+                "critical_since": old["state_changed_utc"],
+            }), "info")
         if changed:
             conn.execute(
                 """INSERT INTO endpoint_alerts (endpoint_id, alert_level, root_cause, state_changed_utc, last_email_key)
@@ -3244,10 +3614,10 @@ async def status(
             now_dt = datetime.now(timezone.utc)
             sources = _sources_snapshot(conn)
             recent_events = _recent_events_snapshot(conn, limit, source)
-            endpoints = _endpoint_snapshots(sources, recent_events, now_dt, _stored_alerts(conn))
+            endpoints = _endpoint_snapshots(sources, recent_events, now_dt, _stored_alerts(conn), _output_clocks(conn))
             counters = fleet_counters(conn, now_dt, STARTED_AT, _heartbeats)
             site_c = _site_c_snapshot(conn, now_dt)
-    return JSONResponse(json.loads(_strict_json({"sources": sources, "recent_events": recent_events, "endpoints": endpoints, "site_c_feed": site_c,
+    return JSONResponse(json.loads(_strict_json({"sources": sources, "recent_events": recent_events, "endpoints": endpoints, "site_c_feed": site_c, "encoders": _encoders_public(),
                                                  "system": _system.snapshot(), "counters": counters,
                                                  "plain_http_senders": _plain_http_senders(now_dt),
                                                  "routes": ROUTES.snapshot(now_dt), "exposed_senders": ROUTES.exposed(now_dt),
@@ -3347,10 +3717,10 @@ async def stream(request: Request, token: str = Query(default="")) -> StreamingR
                         now_dt = datetime.now(timezone.utc)
                         sources = _sources_snapshot(conn)
                         recent_events = _recent_events_snapshot(conn, 50)
-                        endpoints = _endpoint_snapshots(sources, recent_events, now_dt, _stored_alerts(conn))
+                        endpoints = _endpoint_snapshots(sources, recent_events, now_dt, _stored_alerts(conn), _output_clocks(conn))
                         counters = fleet_counters(conn, now_dt, STARTED_AT, _heartbeats)
                         site_c = _site_c_snapshot(conn, now_dt)
-                frame = {"sources": sources, "recent_events": recent_events, "endpoints": endpoints, "site_c_feed": site_c,
+                frame = {"sources": sources, "recent_events": recent_events, "endpoints": endpoints, "site_c_feed": site_c, "encoders": _encoders_public(),
                          "system": _system.snapshot(), "counters": counters, "clock": _clock_snapshot(now_dt), "version": PAGE_VERSION, "staff_alerts": _staff_alerts_public(),
                          "standby": _standby_status(now_dt), "control": _control_status(now_dt), "staff": _staff_public()}
                 yield f"data: {_strict_json(frame)}\n\n"
@@ -3398,8 +3768,12 @@ async def _control_refusal(request) -> Optional[JSONResponse]:
     if not _control_enabled():
         return JSONResponse({"error": "not found"}, status_code=404)
     visitor, moment = _visitor_of(request), time.monotonic()
-    if not _control_rate.allow(visitor, moment):
-        return JSONResponse({"error": "too many control requests; retry later"}, status_code=429, headers={"Retry-After": str(_control_rate.retry_after(visitor, moment))})
+    # The 30-a-minute limit exists to slow a guesser. A caller who already holds a verified session (a signed super-user cookie, the control key, or a live admin session) is not guessing, and the
+    # control page polls the state, the matrix, the encoders, the maintenance card and the reports all at once: counted with guessers it ran out (his screenshot, 2026-11-23).
+    verified = _control_caller_is_super(request) or await _admin_caller(request) is not None
+    limiter = _control_session_rate if verified else _control_rate
+    if not limiter.allow(visitor, moment):
+        return JSONResponse({"error": "too many control requests; retry later"}, status_code=429, headers={"Retry-After": str(limiter.retry_after(visitor, moment))})
     return None
 
 
@@ -3480,9 +3854,13 @@ def _password_login_enabled() -> bool:
     return _control_enabled() and bool(SUPER_USER) and bool(SUPER_PASSWORD_HASH)
 
 
-def _login_page_html() -> str:
-    """The sign-in page that matches what is set up: name and password once a password exists, the old key page until then (so nobody is locked out in between)."""
-    return control_access.login_page_password(staff_url=STAFF_URL) if _password_login_enabled() else control_access.login_page()
+def _login_page_html(on_door: bool = False) -> str:
+    """The sign-in page that matches what is set up: name and password once a password exists, the old key page until then (so nobody is locked out in between).
+    Its "Back to the dashboard" button points at this node's own dashboard ("/"); on the staff door, which serves no dashboard, it points at the public one (DASHBOARD_URL)."""
+    dashboard = DASHBOARD_URL if on_door else None
+    if _password_login_enabled():
+        return control_access.login_page_password(staff_url=STAFF_URL, dashboard_url=dashboard)
+    return control_access.login_page(dashboard_url=dashboard)
 
 
 def _session_cookie(request, value: str, max_age: int) -> str:
@@ -3551,12 +3929,51 @@ async def control_logout(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True}, headers=cleared)
 
 
+@app.post("/control/session/renew")
+async def control_session_renew(request: Request) -> JSONResponse:
+    """Gives the signed-in super user or admin a fresh three minutes (the page calls it when a person really touches it, at most every ten seconds). It renews exactly the session the caller
+    already holds, as the same kind of cookie, and nothing else: a staff person's cookie, a demoted admin's and no cookie at all get 401, a request from another site is refused, and nobody
+    else's session is touched (unlike a log-out, which ends every super-user session)."""
+    refusal = await _control_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _is_same_site_json(request):
+        return JSONResponse({"error": "this must come from the control page itself"}, status_code=403)
+    now = datetime.now(timezone.utc)
+    if _control_caller_is_super(request):
+        token = control_access.issue_session(CONTROL_KEY, now, IDLE_SESSION_SECONDS, _session_generation())
+        return JSONResponse({"ok": True, "seconds": IDLE_SESSION_SECONDS}, headers={"Set-Cookie": _session_cookie(request, token, IDLE_SESSION_SECONDS), "Cache-Control": "no-store"})
+    admin = await _admin_caller(request)
+    if admin is None:
+        return JSONResponse({"error": "sign in first"}, status_code=401, headers={"Cache-Control": "no-store"})
+    person = (await _staff_state())["people"][admin]
+    token = staff.issue_session(CONTROL_KEY, admin, person["tag"], now, IDLE_SESSION_SECONDS)
+    return JSONResponse({"ok": True, "seconds": IDLE_SESSION_SECONDS}, headers={"Set-Cookie": _staff_cookie(request, token, IDLE_SESSION_SECONDS), "Cache-Control": "no-store"})
+
+
+@app.post("/control/session/end")
+async def control_session_end(request: Request) -> JSONResponse:
+    """The page's way of signing itself out when time is up: it empties the ONE cookie this browser really holds (the super user's, or an admin's staff cookie) and nothing more. It does NOT end
+    other sessions, which is what makes it safe for an idle tab to call (the real log-out, /control/logout, ends every super-user session on this node). Without a valid session there is nothing to
+    empty (an expired cookie is already gone), so it answers ok and sets nothing; it can never be used to learn anything."""
+    if not _control_enabled():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _is_same_site_json(request):
+        return JSONResponse({"error": "this must come from the control page itself"}, status_code=403)
+    headers = {"Cache-Control": "no-store"}
+    if _control_caller_is_super(request):
+        headers["Set-Cookie"] = _session_cookie(request, "", 0)
+    elif await _admin_caller(request) is not None:
+        headers["Set-Cookie"] = _staff_cookie(request, "", 0)
+    return JSONResponse({"ok": True}, headers=headers)
+
+
 @app.get("/control/login")
-async def control_login_page() -> Response:
+async def control_login_page(request: Request) -> Response:
     """Where the super user signs in (while access is OFF this is the way in for a browser)."""
     if not _control_enabled():
         return Response("not found", media_type="text/plain", status_code=404)
-    return Response(_login_page_html(), media_type="text/html; charset=utf-8", headers=NO_CACHE_HEADERS)
+    return Response(_login_page_html(on_door=_on_staff_door(request)), media_type="text/html; charset=utf-8", headers=NO_CACHE_HEADERS)
 
 
 # ---- The control panel: buttons that change BOTH nodes --------------------------------------------------------------------------------------------
@@ -3592,6 +4009,27 @@ def _peer_request(method: str, path: str, payload=None, timeout: int = 10):
         return error.code, body if isinstance(body, dict) else {}
     except Exception:  # noqa: BLE001 -- any failure to talk to the other node is simply "not reached"
         return None, {}
+
+
+def _peer_encoders():
+    """The standby's one question to Core for the Encoders card: a read-only GET with a short wait (the unpublished design notes part 7)."""
+    return _peer_request("GET", "/control/encoders/live", None, 5)
+
+
+# The Encoders card on the STANDBY: it cannot reach the encoders, so it asks Core for the block Core's own feed made and shows it as coming through Core (encoder_feed.Relay).
+ENCODER_RELAY = encoder_feed.Relay(_peer_encoders) if IS_STANDBY and CONTROL_KEY else None
+
+
+def _peer_zixi():
+    """The standby's one question to Core for the Zixi Feed card and its alarm: a read-only GET with a short wait (the unpublished design notes)."""
+    return _peer_request("GET", "/control/zixi/live", None, 5)
+
+
+# The Zixi Feed on the STANDBY: it cannot read the device, so it asks Core for the block Core's own reader made, shows it, and judges it with its own clocks. When Core goes quiet it has no
+# Zixi basis and the studio PCs' multicast readings decide (zixi_feed.Relay).
+ZIXI_RELAY = zixi_feed.Relay(_peer_zixi, zixi_feed.ladder_from_environ(os.environ)) if IS_STANDBY and CONTROL_KEY else None
+if ZIXI_RELAY is not None:
+    ZIXI_BASIS = ZIXI_RELAY
 
 
 def _other_node() -> str:
@@ -3702,9 +4140,27 @@ async def control_panel(request: Request) -> Response:
     """The control page. Without a session the person is sent to the sign-in page."""
     if not _control_enabled():
         return Response("not found", media_type="text/plain", status_code=404)
+    home = DASHBOARD_URL if _on_staff_door(request) else None      # where the page goes when the time is up: this node's own dashboard, or on the staff door (which serves none) the public one
     if not _control_caller_is_super(request):
-        return Response("", status_code=302, headers={"Location": "/control/login", "Cache-Control": "no-store"})
-    return Response(control_access.panel_page(), media_type="text/html; charset=utf-8", headers=NO_CACHE_HEADERS)
+        admin = await _admin_display_of(request)                    # an ADMIN gets the smaller page (no node or access buttons, no accounts), made without those parts at all
+        if admin is None:
+            return Response("", status_code=302, headers={"Location": "/control/login", "Cache-Control": "no-store"})
+        return Response(control_access.panel_page(admin_name=admin, home_url=home), media_type="text/html; charset=utf-8", headers=NO_CACHE_HEADERS)
+    return Response(control_access.panel_page(home_url=home), media_type="text/html; charset=utf-8", headers=NO_CACHE_HEADERS)
+
+
+@app.get("/control/panel/me")
+async def control_panel_me(request: Request) -> JSONResponse:
+    """The admin page's own data, and its sign-out signal: an active admin gets their view (themselves, who is on shift, the open failures, the last day's finished ones) and whether the page
+    may show the AV matrix card; anyone else, including an admin who was just deleted, disabled or demoted, gets 401 and the page returns to the sign-in page by itself."""
+    refusal = await _control_refusal(request)
+    if refusal is not None:
+        return refusal
+    admin = await _admin_caller(request)
+    if admin is None:
+        return JSONResponse({"error": "sign in first"}, status_code=401)
+    view = staff.admin_view(await _staff_state(), admin, datetime.now(timezone.utc))
+    return JSONResponse(json.loads(_strict_json({"ok": True, **view, "matrix": {"available": bool(IS_STANDBY or MATRIX_SWITCHER is not None)}})), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/control/panel/state")
@@ -3712,8 +4168,9 @@ async def control_panel_state(request: Request) -> JSONResponse:
     refusal = await _control_refusal(request)
     if refusal is not None:
         return refusal
-    if not _control_caller_is_super(request):
-        return JSONResponse({"error": "sign in first"}, status_code=401)
+    denied = await _super_only_refusal(request)
+    if denied is not None:
+        return denied
     snapshot = await _panel_snapshot()
     snapshot["matrix"] = {"available": bool(IS_STANDBY or MATRIX_SWITCHER is not None)}      # whether the page may show the AV matrix card (the standby relays, Core answers if it has a matrix); the card's own endpoints check again
     return JSONResponse(json.loads(_strict_json(snapshot)))
@@ -3725,8 +4182,9 @@ async def control_panel_act(request: Request) -> JSONResponse:
     refusal = await _control_refusal(request)
     if refusal is not None:
         return refusal
-    if not _control_caller_is_super(request):
-        return JSONResponse({"error": "sign in first"}, status_code=401)
+    denied = await _super_only_refusal(request)
+    if denied is not None:
+        return denied
     if not control_access.key_matches(CONTROL_KEY, request.headers.get("x-watchdog-control")) and not _is_same_site_json(request):
         return JSONResponse({"error": "a button press must come from the control page itself"}, status_code=403)
     payload, failure = await _json_body(request)
@@ -3741,6 +4199,73 @@ async def control_panel_act(request: Request) -> JSONResponse:
         logger.error("[main.py::control_panel_act] error | error=%r", exc)
         return JSONResponse({"ok": False, "messages": ["Something went wrong; press the button again."]}, status_code=500)
     return JSONResponse(json.loads(_strict_json(result)))
+
+
+@app.get("/control/panel/maintenance")
+async def maintenance_panel(request: Request) -> JSONResponse:
+    """The six playouts and which are in maintenance, for the super user only (an admin gets 403, anyone else 401)."""
+    refusal = await _control_refusal(request)
+    if refusal is not None:
+        return refusal
+    denied = await _super_only_refusal(request)
+    if denied is not None:
+        return denied
+    return JSONResponse(json.loads(_strict_json({"ok": True, "rows": maintenance.panel_rows(MAINTENANCE, PLAYOUT_ENDPOINTS)})), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/control/panel/maintenance")
+async def maintenance_panel_change(request: Request) -> JSONResponse:
+    """Switches one playout into or out of maintenance: {"endpoint_id": "MAIN-USA", "on": true, "confirm": true}. The super user only, from the control page itself. Switching ON needs
+    confirm: true (the page asks first; the server refuses a request that does not say so). The change is applied here and relayed to the other node; the answer says whether that reached it."""
+    refusal = await _control_refusal(request)
+    if refusal is not None:
+        return refusal
+    denied = await _super_only_refusal(request)
+    if denied is not None:
+        return denied
+    if not control_access.key_matches(CONTROL_KEY, request.headers.get("x-watchdog-control")) and not _is_same_site_json(request):
+        return JSONResponse({"error": "a press must come from the control page itself"}, status_code=403)
+    payload, failure = await _json_body(request)
+    if failure is not None:
+        return failure
+    if set(payload) - {"endpoint_id", "on", "confirm"}:
+        return JSONResponse({"error": "send only endpoint_id, on and confirm"}, status_code=400)
+    endpoint_id, on = payload.get("endpoint_id"), payload.get("on")
+    if not isinstance(endpoint_id, str) or endpoint_id not in PLAYOUT_IDS:
+        return JSONResponse({"error": "unknown playout"}, status_code=400)
+    if not isinstance(on, bool):
+        return JSONResponse({"error": "on must be true or false"}, status_code=400)
+    if on and payload.get("confirm") is not True:
+        return JSONResponse({"error": "switching maintenance on needs confirm: true"}, status_code=400)
+    event = await _maintenance_change(endpoint_id, on, maintenance.DEFAULT_NAME)      # never the sign-in name: it is the super user's e-mail address, and the events and the status are public
+    peer = "none"
+    if _peer_base():
+        record = MAINTENANCE.get(endpoint_id)
+        status_code, _ = await asyncio.to_thread(_peer_request, "POST", "/control/maintenance", {"records": {endpoint_id: record}} if record else {"records": {}}, 6)
+        peer = "updated" if status_code == 200 else "not_reached"
+    return JSONResponse(json.loads(_strict_json({"ok": True, "changed": event is not None, "peer": peer, "rows": maintenance.panel_rows(MAINTENANCE, PLAYOUT_ENDPOINTS)})))
+
+
+@app.get("/control/maintenance")
+async def maintenance_peer_records(request: Request) -> JSONResponse:
+    """This node's records, for the other node. Only the control key opens it (a session is not enough)."""
+    refusal = await _peer_refusal(request)
+    if refusal is not None:
+        return refusal
+    return JSONResponse(json.loads(_strict_json({"records": dict(MAINTENANCE)})))
+
+
+@app.post("/control/maintenance")
+async def maintenance_peer_ingest(request: Request) -> JSONResponse:
+    """Records from the other node. Each is checked like any outside input; the later change wins, so a repeated or old one changes nothing."""
+    refusal = await _peer_refusal(request)
+    if refusal is not None:
+        return refusal
+    payload, failure = await _json_body(request)
+    if failure is not None:
+        return failure
+    changed = await _maintenance_adopt(payload.get("records"))
+    return JSONResponse({"ok": True, "changed": changed})
 
 
 # ---- AV matrix: the endpoints (the unpublished design notes section 3) ---------------------------------------------------------------------------------------------------
@@ -3938,6 +4463,11 @@ async def _matrix_caller(request) -> Optional[tuple]:
     on_door = bool(IS_STANDBY and _on_staff_door(request))
     if _control_caller_is_super(request):
         return (SUPER_USER or "super user"), ("staff-door" if on_door else ("standby-site" if IS_STANDBY else "core-site"))
+    if not _access_on():
+        return None                                               # while access is OFF an office PC, a pass holder and an admin are shut out too: only the super user presses the matrix
+    admin = await _admin_display_of(request)                      # a signed-in ADMIN, from any address (his request, 2026-11-16), named by their display name
+    if admin:
+        return (matrix.clean_text(admin, 80).strip() or "admin"), "admin-site"
     if on_door:
         return (matrix.clean_text(await _staff_display_of(request) or "", 80).strip() or "office PC"), "office-pc"
     if _office_pass_valid(request):
@@ -3996,6 +4526,220 @@ async def matrix_panel_switch(request: Request) -> JSONResponse:
     if status is None or (status or 0) >= 500:
         return JSONResponse({"ok": False, "state": "core_unreachable", "message": "Core did not answer in time. The matrix may or may not have switched: press Refresh to see what it shows."})
     return JSONResponse({"ok": False, "state": "core_refused", "message": f"Core did not accept the request (code {status}). Nothing was sent to the matrix."})
+
+
+# ---- Encoder restart: the endpoints (the unpublished design notes) ----------------------------------------------------------------------------------------------------
+# Two layers, like the matrix. CORE's key endpoints (/control/encoders, /control/encoders/restart) touch the encoders and answer ONLY the internal control key. The BROWSER endpoints
+# (/control/panel/encoders) answer ONLY the signed-in super user (no staff, no office PC: a restart interrupts a live stream) and exist on both nodes; on the standby they relay to Core.
+def _encoder_refusal(request) -> Optional[JSONResponse]:
+    """None when the request may go on, else the refusal: no control phase means no door at all (404), and a visitor over its own encoder allowance waits (429)."""
+    if not _control_enabled():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    visitor, moment = _visitor_of(request), time.monotonic()
+    if not _encoder_rate.allow(visitor, moment):
+        return JSONResponse({"error": "too many encoder requests; retry later"}, status_code=429, headers={"Retry-After": str(_encoder_rate.retry_after(visitor, moment))})
+    return None
+
+
+def _encoder_choice(payload: dict, extra=frozenset()) -> tuple:
+    """(encoder key, None), or (None, a 400 response). A request can only NAME one of the fixed encoders and must say confirm: true (the page asks first; the server refuses a request
+    that does not say so, so the question cannot be skipped by accident). No address, command or other field is ever accepted."""
+    if set(payload) - ({"encoder", "confirm"} | set(extra)):
+        return None, JSONResponse({"error": "send only the encoder and confirm"}, status_code=400)
+    key = payload.get("encoder")
+    if not isinstance(key, str) or key not in encoders.KEYS:
+        return None, JSONResponse({"error": "unknown encoder"}, status_code=400)
+    if payload.get("confirm") is not True:
+        return None, JSONResponse({"error": "a restart needs confirm: true"}, status_code=400)
+    return key, None
+
+
+async def _encoder_mail(outcome, operator: str) -> None:
+    """Tells the super user about every restart that went to an encoder, whatever came of it. Never raises: a broken mail server must not change what the page is told."""
+    if not SUPER_EMAIL_TO:
+        return
+    ip = next((item.ip for item in encoders.ENCODERS if item.key == outcome.encoder), "")
+    body = (f"{outcome.message}\n\nEncoder: {outcome.name} ({ip})\nResult: {outcome.state}\nPressed by: {matrix.clean_text(operator, 80)}\nTime (UTC): {outcome.finished_at}\n\n"
+            "If you did not press this, change the control password and the encoders' logins.")
+    try:
+        await asyncio.to_thread(send_plain_mail, f"[Watchdog] Encoder restart {outcome.state.upper()}: {outcome.name}", body, SUPER_EMAIL_TO)
+    except Exception as exc:  # noqa: BLE001 -- the answer to the operator does not depend on the mail
+        logger.error("[main.py::_encoder_mail] error | error=%r action=continue", exc)
+
+
+async def _encoder_audit(outcome, operator: str, via: str, visitor: str) -> None:
+    """One row of the audit log for a restart that reached an encoder, and a mail. `operator` and `via` are only what the caller CLAIMS (anyone holding the key can write them), so the
+    row also records `from`, the address the server itself saw. A logging problem is reported in the service log and never changes the answer."""
+    detail = {"message": outcome.message, "http_status": outcome.http_status, "note": outcome.note, "from": matrix.clean_text(visitor, 80)}
+    try:
+        async with _db_lock:
+            with db() as conn:
+                encoders.insert_log(conn, outcome.started_at, operator, outcome.encoder, outcome.state, via, detail)
+                encoders.prune(conn)
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
+        logger.error("[main.py::_encoder_audit] error | error=%r action=answer_anyway", exc)
+    logger.info("[main.py::_encoder_audit] output_returned | encoder=%s result=%s operator=%s via=%s", outcome.encoder, outcome.state, matrix.clean_text(operator, 80), via)
+    try:
+        await asyncio.wait_for(_encoder_mail(outcome, operator), timeout=ENCODER_MAIL_WAIT_SECONDS)
+    except asyncio.TimeoutError:                      # the mail thread keeps going; the page is not kept waiting for a slow mail server
+        logger.warning("[main.py::_encoder_audit] decision | action=answer_before_the_mail_finished")
+
+
+async def _encoder_status_view(fresh: bool = False) -> dict:
+    """The status the page shows: each encoder's reading plus when it was last restarted from here. A locked or broken log leaves the last-restart facts empty; it never takes the
+    status (and so the buttons) down while the encoders themselves are fine."""
+    status = await asyncio.to_thread(ENCODER_RESTARTER.status, fresh)
+    last: dict = {}
+    try:
+        async with _db_lock:
+            with db() as conn:
+                last = encoders.last_by_encoder(conn)
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
+        logger.error("[main.py::_encoder_status_view] error | error=%r action=status_without_the_log", exc)
+    return {**status, "encoders": [{**item, "last": last.get(item["key"])} for item in status["encoders"]]}
+
+
+async def _encoder_run(key: str, operator: str, via: str, visitor: str) -> tuple:
+    """One press on THIS node's encoders, logged and mailed. The caller shields it, because the restart goes on when a browser or the tunnel drops the request, and the log must not skip it."""
+    outcome = await asyncio.to_thread(ENCODER_RESTARTER.restart, key)
+    if outcome.reached:
+        await _encoder_audit(outcome, operator, via, visitor)
+    return outcome, await _encoder_status_view(True)
+
+
+async def _encoder_answer(key: str, operator: str, via: str, visitor: str) -> JSONResponse:
+    """Runs one press and shapes the answer: 200 with the outcome and a fresh status, or 409 (busy, not set up) with nothing sent and no log row."""
+    outcome, status = await asyncio.shield(_encoder_run(key, operator, via, visitor))
+    return JSONResponse(json.loads(_strict_json({**outcome.as_dict(), "status": status})), status_code=409 if outcome.state in ("busy", "not_set") else 200)
+
+
+@app.get("/control/encoders")
+async def encoder_status(request: Request) -> JSONResponse:
+    """CORE: the encoders as they read now. Key only. `?fresh=1` reads them again instead of reusing a reading under three seconds old."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _has_control_key(request):                        # the key is checked BEFORE whether encoders are set up, so a stranger gets the same answer from every node
+        return JSONResponse({"error": "missing or invalid control key"}, status_code=401)
+    if ENCODER_RESTARTER is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    fresh = str((getattr(request, "query_params", None) or {}).get("fresh", "")) == "1"
+    return JSONResponse(json.loads(_strict_json(await _encoder_status_view(fresh))))
+
+
+@app.get("/control/encoders/live")
+async def encoder_live(request: Request) -> JSONResponse:
+    """CORE: the Encoders card's block as its dashboard shows it, for the standby's dashboard to show too. Read only; the internal key only; the same answer for a stranger from every node;
+    404 on the standby. Core always has a block, because the ZowieBox's row is always on it (NO LOGIN when it has none)."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _has_control_key(request):
+        return JSONResponse({"error": "missing or invalid control key"}, status_code=401)
+    block = None if IS_STANDBY else _with_zowie(_card_of(ENCODER_FEED), _core_zowie())      # with the ZowieBox's row (NO LOGIN when it has none), so the standby can show it too
+    if block is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse(json.loads(_strict_json({"encoders": block})))
+
+
+@app.get("/control/zixi/live")
+async def zixi_live(request: Request) -> JSONResponse:
+    """CORE: the Zixi Feed's block as its dashboard shows it, for the standby to show and judge too. Read only; the internal key only; the same answer for a stranger from every node; 404 where
+    there is no Zixi reader (the standby, or no Zixi login)."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _has_control_key(request):
+        return JSONResponse({"error": "missing or invalid control key"}, status_code=401)
+    if ZIXI_FEED is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse(json.loads(_strict_json({"zixi": ZIXI_FEED.snapshot()})))
+
+
+@app.post("/control/encoders/restart")
+async def encoder_restart(request: Request) -> JSONResponse:
+    """CORE: restarts one encoder. Key only. Body: {"encoder", "confirm": true, "operator", "via"}. Busy and not-set-up answer 409."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _has_control_key(request):
+        return JSONResponse({"error": "missing or invalid control key"}, status_code=401)
+    if ENCODER_RESTARTER is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    payload, failure = await _json_body(request)
+    if failure is not None:
+        return failure
+    key, bad = _encoder_choice(payload, {"operator", "via"})
+    if bad is not None:
+        return bad
+    operator = payload.get("operator", "control key")
+    if not isinstance(operator, str) or not 1 <= len(operator.strip()) <= 80:
+        return JSONResponse({"error": "operator must be 1 to 80 characters"}, status_code=400)
+    via = payload.get("via") if payload.get("via") in ENCODER_VIA else "control-key"
+    return await _encoder_answer(key, operator, via, _visitor_of(request))
+
+
+async def _encoder_caller(request) -> Optional[tuple]:
+    """(operator, way in) for a browser caller who may use the encoder card, else None (404, and the card stays hidden). Two kinds and no other: the signed-in super user, and a signed-in
+    ADMIN (his request, 2026-11-16), named by their display name. Not staff, not an office PC: a restart interrupts a live stream."""
+    if _control_caller_is_super(request):
+        return (SUPER_USER or "super user"), ("standby-site" if IS_STANDBY else "core-site")
+    admin = await _admin_display_of(request)
+    if admin:
+        return (matrix.clean_text(admin, 80).strip() or "admin"), "admin-site"
+    return None
+
+
+@app.get("/control/panel/encoders")
+async def encoder_panel_status(request: Request) -> JSONResponse:
+    """BROWSER: the encoders as they read now, for the signed-in super user or an admin. Core reads them directly; the standby asks Core through the relay. A node or a Core with no
+    encoder login answers 404, so the card stays hidden; Core not reached is said so plainly."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    if await _encoder_caller(request) is None or (not IS_STANDBY and ENCODER_RESTARTER is None):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    fresh = str((getattr(request, "query_params", None) or {}).get("fresh", "")) == "1"
+    if not IS_STANDBY:
+        return JSONResponse(json.loads(_strict_json({**await _encoder_status_view(fresh), "core_reached": True})))
+    status, data = await asyncio.to_thread(_peer_request, "GET", "/control/encoders" + ("?fresh=1" if fresh else ""))
+    if status == 200 and isinstance(data, dict):
+        return JSONResponse(json.loads(_strict_json({**data, "core_reached": True})))
+    if status is None:
+        return JSONResponse({"core_reached": False, "encoders": [], "error": "Core was not reached."})
+    if status == 404:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return JSONResponse({"core_reached": True, "encoders": [], "error": f"Core answered with code {status}."})
+
+
+@app.post("/control/panel/encoders")
+async def encoder_panel_restart(request: Request) -> JSONResponse:
+    """BROWSER: one restart from the signed-in super user or an admin. It must come from the page itself (a same-origin JSON request), and it must say confirm: true. Core restarts directly;
+    the standby relays to Core. The browser can name only an encoder (and confirm): never the operator, the way in, an address or a command; both are decided here."""
+    refusal = _encoder_refusal(request)
+    if refusal is not None:
+        return refusal
+    caller = await _encoder_caller(request)
+    if caller is None or (not IS_STANDBY and ENCODER_RESTARTER is None):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _has_control_key(request) and not _is_same_site_json(request):
+        return JSONResponse({"error": "a press must come from the control page itself"}, status_code=403)
+    payload, failure = await _json_body(request)
+    if failure is not None:
+        return failure
+    key, bad = _encoder_choice(payload)
+    if bad is not None:
+        return bad
+    operator, via = caller
+    if not IS_STANDBY:
+        return await _encoder_answer(key, operator, via, _visitor_of(request))
+    relay = {"encoder": key, "confirm": True, "operator": operator, "via": via}
+    status, data = await asyncio.to_thread(_peer_request, "POST", "/control/encoders/restart", relay, ENCODER_RESTART_TIMEOUT_SECONDS)
+    if status in (200, 400, 409) and isinstance(data, dict) and data:
+        return JSONResponse(json.loads(_strict_json(data)), status_code=status)
+    if status is None or (status or 0) >= 500:
+        return JSONResponse({"ok": False, "state": "core_unreachable", "message": "Core did not answer in time. The encoder may or may not have been restarted: check its status in a moment."})
+    return JSONResponse({"ok": False, "state": "core_refused", "message": f"Core did not accept the request (code {status}). Nothing was sent to the encoder."})
 
 
 # ---- Staff: storing rows, signing in, the pages' data, and copying rows between the two nodes ----------------------------------------------------------------
@@ -4119,7 +4863,7 @@ def _staff_alerts_public() -> dict:
 async def _staff_caller(request) -> Optional[str]:
     """The username of a valid staff cookie, or None. His cookie is a different cookie signed another way, so it can never be taken for this one. A staff cookie counts only on the
     staff door: shown anywhere else it is no session at all."""
-    if not _control_enabled() or not _on_staff_door(request):
+    if not _control_enabled() or not _access_on() or not _on_staff_door(request):          # while access is OFF only the super user has a session (his rule, 2026-11-23)
         return None
     for part in str(request.headers.get("cookie", "")).split(";"):
         name, _, value = part.strip().partition("=")
@@ -4131,6 +4875,38 @@ async def _staff_caller(request) -> Optional[str]:
 async def _staff_display_of(request) -> Optional[str]:
     name = await _staff_caller(request)
     return (await _staff_state())["people"][name]["display"] if name else None
+
+
+async def _admin_caller(request) -> Optional[str]:
+    """The username of a valid staff session whose person is, right now, an ACTIVE ADMIN, from ANY address, or None (his request, 2026-11-16). It is the staff cookie (so a reset, a disable
+    and a delete all end it at once: staff.verify_session reads the live account every time) plus a look at the live role (so a demotion ends it too). Nothing here is cached: every
+    request asks the replayed log, which is why an admin who is deleted is shut out on their very next request. The super user's cookie is another cookie and never an admin one.
+    While access is OFF an admin has NO session either (his rule, 2026-11-23: "when I turn off access even admin should lose access, only the super user"): every door that asks this question
+    answers "sign in first", the control page sends them to the dashboard, which shows the unavailable page, and they sign in again only when access is back."""
+    if not _control_enabled() or not _access_on():
+        return None
+    state = await _staff_state()
+    for part in str(request.headers.get("cookie", "")).split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == STAFF_COOKIE:
+            who = staff.verify_session(CONTROL_KEY, value, datetime.now(timezone.utc), state)
+            return who if who and staff.is_admin(state, who) else None
+    return None
+
+
+async def _admin_display_of(request) -> Optional[str]:
+    name = await _admin_caller(request)
+    return (await _staff_state())["people"][name]["display"] if name else None
+
+
+async def _super_only_refusal(request) -> Optional[JSONResponse]:
+    """None for the signed-in super user; otherwise the refusal for a door only he may use. A signed-in ADMIN gets a plain 403 (they are who they say, and this is not theirs: the page must
+    NOT sign them out); anyone else gets 401 "sign in first"."""
+    if _control_caller_is_super(request):
+        return None
+    if await _admin_caller(request) is not None:
+        return JSONResponse({"error": "Only the super user can do that."}, status_code=403)
+    return JSONResponse({"error": "sign in first"}, status_code=401)
 
 
 async def _staff_dummy_hash() -> str:
@@ -4159,11 +4935,15 @@ def _staff_locked(wait: int) -> JSONResponse:
 async def _staff_sign_in(request, username: str, password) -> JSONResponse:
     """A staff person signs in on the same page as the super user. Own lockout counters; the same words for an unknown name, a wrong password and a disabled account; and no
     staff sign-in at all while access is OFF (only the super user gets through then). Staff sign in ONLY on the staff door (his rule of 2026-11-02: the two office PCs, reached
-    over Tailscale); anywhere else the answer is the same whatever the password, and it is not a password guess, so it never counts toward a lockout."""
-    if not _on_staff_door(request):
+    over Tailscale); anywhere else the answer is the same whatever the password, and it is not a password guess, so it never counts toward a lockout.
+    The one exception is an ADMIN (his request, 2026-11-16: a supervisor who "can sign into control from any device"): the name is looked up first, and only an active admin goes on to the
+    password check away from the office door, with the same lockout as everyone and one more rule (a long password, because the door no longer protects it). Every other name, right or
+    wrong password, still gets the door refusal and nothing is learned about the password."""
+    on_door = _on_staff_door(request)
+    if not on_door and not staff.is_admin(await _staff_state(), username):
         return JSONResponse({"error": "Staff can sign in only on the office PCs, through the staff address."}, status_code=403)
     if not _access_on():
-        return JSONResponse({"error": "Access is switched off. Staff can sign in again when it is switched on."}, status_code=403)
+        return JSONResponse({"error": "The service is temporarily unavailable. Staff can sign in again when it is restored."}, status_code=403)
     visitor = _visitor_of(request)
     wait = _staff_wait(username, visitor, time.monotonic())
     if wait:
@@ -4183,8 +4963,31 @@ async def _staff_sign_in(request, username: str, password) -> JSONResponse:
     if not accepted:
         logger.warning("[main.py::_staff_sign_in] decision | action=login_refused reason=wrong_name_or_password")
         return JSONResponse({"error": "That name or password was not accepted."}, status_code=401)
-    token = staff.issue_session(CONTROL_KEY, username, person["tag"], datetime.now(timezone.utc))
-    return JSONResponse({"ok": True, "next": "/staff"}, headers={"Set-Cookie": _staff_cookie(request, token, staff.SESSION_SECONDS), "Cache-Control": "no-store"})
+    is_admin = staff.is_admin(await _staff_state(), username)
+    if not on_door:
+        weak = staff.admin_password_problem(password)               # the password was right, so this is not a guess and is not counted; only the length is refused
+        if weak:
+            return JSONResponse({"error": weak[:1].upper() + weak[1:] + "."}, status_code=403)
+        if not is_admin:                                             # an admin demoted in the instant between the two lookups
+            return JSONResponse({"error": "Staff can sign in only on the office PCs, through the staff address."}, status_code=403)
+    seconds = IDLE_SESSION_SECONDS if is_admin else staff.SESSION_SECONDS              # an admin's session is the short idle one; a staff person's lasts their shift
+    token = staff.issue_session(CONTROL_KEY, username, person["tag"], datetime.now(timezone.utc), seconds)
+    return JSONResponse({"ok": True, "next": "/control/panel" if is_admin else "/staff"}, headers={"Set-Cookie": _staff_cookie(request, token, seconds), "Cache-Control": "no-store"})
+
+
+NO_CLIP_TITLES = frozenset({"not reported by sender", "not reported", "unknown", "-"})
+
+
+def _clip_of_endpoint(endpoint: dict) -> Optional[str]:
+    """The title of the clip the playout last reported playing, for the incident report (his request, 2026-11-16), or None when it reported none. Never raises: a missing or odd
+    now_playing block just means the report says "not recorded"."""
+    try:
+        title = (endpoint.get("now_playing") or {}).get("title")
+    except AttributeError:
+        return None
+    if not isinstance(title, str) or not title.strip() or title.strip().lower() in NO_CLIP_TITLES:
+        return None
+    return title.strip()
 
 
 async def _staff_note_failure(endpoint: dict) -> None:
@@ -4197,7 +5000,8 @@ async def _staff_note_failure(endpoint: dict) -> None:
     try:
         if not (_control_enabled() and _access_on() and _delivery_allowed()):      # only the node that may alert people records it, or both nodes would count one alarm
             return
-        row = await _staff_write(lambda state, now: staff.failure_row(state, endpoint.get("endpoint_id"), endpoint.get("root_cause"), endpoint.get("display_name"), now, NODE, secrets.token_hex(4)))
+        clip = _clip_of_endpoint(endpoint)
+        row = await _staff_write(lambda state, now: staff.failure_row(state, endpoint.get("endpoint_id"), endpoint.get("root_cause"), endpoint.get("display_name"), now, NODE, secrets.token_hex(4), clip=clip))
     except staff.StaffError as error:
         logger.warning("[main.py::_staff_note_failure] skipped (%s)", error)
         return
@@ -4340,8 +5144,9 @@ async def _staff_change_password(request, name: str, payload: dict) -> JSONRespo
         stored = await asyncio.to_thread(control_login.hash_password, new)
     await _staff_do(staff.Actor("staff", name), "change_password", {"password_hash": stored})
     state = await _staff_state()
-    token = staff.issue_session(CONTROL_KEY, name, state["people"][name]["tag"], datetime.now(timezone.utc))
-    return _staff_view_response(state, name, headers={"Set-Cookie": _staff_cookie(request, token, staff.SESSION_SECONDS)})
+    seconds = IDLE_SESSION_SECONDS if staff.is_admin(state, name) else staff.SESSION_SECONDS
+    token = staff.issue_session(CONTROL_KEY, name, state["people"][name]["tag"], datetime.now(timezone.utc), seconds)
+    return _staff_view_response(state, name, headers={"Set-Cookie": _staff_cookie(request, token, seconds)})
 
 
 @app.post("/staff/act")
@@ -4366,7 +5171,7 @@ async def staff_act(request: Request) -> JSONResponse:
         if action in ("start_shift", "finish_shift"):
             await _staff_do(actor, action, {})
         elif action == "done":
-            await _staff_do(actor, "done", {"fid": payload.get("fid"), "note": payload.get("note")})
+            await _staff_do(actor, "done", {"fid": payload.get("fid"), "note": payload.get("note"), "cause": payload.get("cause"), "fix": payload.get("fix")})
         elif action == "acknowledge":
             await _staff_do(actor, "acknowledge", {"fid": payload.get("fid")})
         elif action == "change_password":
@@ -4397,7 +5202,9 @@ async def _panel_staff_args(action: str, payload: dict) -> dict:
         problem = staff.username_problem(username) if action == "add_person" else None
         if action == "add_person":
             problem = problem or staff.display_problem(payload.get("display"))
-        problem = problem or staff.staff_password_problem(password)
+        # A password for an ADMIN must be long (they sign in from outside the office); for anyone else the simple staff rule. The role is read live, never from the page.
+        for_admin = action == "reset_password" and staff.is_admin(await _staff_state(), username)
+        problem = problem or (staff.admin_set_password_problem(password) if for_admin else staff.staff_password_problem(password))
         if problem:
             raise staff.StaffError(problem[:1].upper() + problem[1:] + ("" if problem.endswith(".") else "."))
         async with _login_slots:
@@ -4406,13 +5213,13 @@ async def _panel_staff_args(action: str, payload: dict) -> dict:
         if action == "add_person":
             args["display"] = payload.get("display")
         return args
-    if action in ("disable_person", "delete_person", "start_shift", "finish_shift"):
+    if action in ("disable_person", "delete_person", "start_shift", "finish_shift", "make_admin", "make_staff"):
         return {"username": payload.get("username")}
     if action == "assign":
         return {"fid": payload.get("fid"), "people": payload.get("people")}
     if action == "unassign":
         return {"fid": payload.get("fid"), "username": payload.get("username")}
-    return {"fid": payload.get("fid"), "note": payload.get("note")}
+    return {"fid": payload.get("fid"), "note": payload.get("note"), "cause": payload.get("cause"), "fix": payload.get("fix")}
 
 
 @app.get("/control/panel/staff")
@@ -4420,18 +5227,52 @@ async def control_panel_staff(request: Request) -> JSONResponse:
     refusal = await _control_refusal(request)
     if refusal is not None:
         return refusal
-    if not _control_caller_is_super(request):
-        return JSONResponse({"error": "sign in first"}, status_code=401)
+    denied = await _super_only_refusal(request)
+    if denied is not None:
+        return denied
     return JSONResponse(json.loads(_strict_json({"ok": True, **staff.panel_view(await _staff_state(), datetime.now(timezone.utc))})))
+
+
+@app.get("/control/panel/reports")
+async def control_panel_reports(request: Request, days: int = staff.REPORTS_DAYS_DEFAULT) -> JSONResponse:
+    """The incident reports for the control panel: every failure of the last `days` days (30 unless asked, at most a year), newest first, with the clip that was playing, who
+    held it, who said they were on it and what the person who finished it wrote. Read only, from the same rows the Staff page writes. The super user and a signed-in ADMIN may read it."""
+    refusal = await _control_refusal(request)
+    if refusal is not None:
+        return refusal
+    if not _control_caller_is_super(request) and await _admin_caller(request) is None:
+        return JSONResponse({"error": "sign in first"}, status_code=401)
+    return JSONResponse(json.loads(_strict_json({"ok": True, **staff.incident_reports(await _staff_state(), datetime.now(timezone.utc), days)})), headers={"Cache-Control": "no-store"})
+
+
+async def _admin_shift_press(admin: str, action: str, payload: dict) -> JSONResponse:
+    """What an ADMIN may press here: start or finish their OWN shift, nothing else (his request, 2026-11-16). Any other action, or a shift of somebody else, is a plain 403 and nothing is
+    stored; the name is the session's, never the request's. The answer is the admin's own view, so the page redraws from it."""
+    if action not in ADMIN_PANEL_ACTIONS:
+        return JSONResponse({"error": "Only the super user can do that."}, status_code=403)
+    if payload.get("username") not in (None, admin):
+        return JSONResponse({"error": "You can only change your own shift."}, status_code=403)
+    try:
+        await _staff_do(staff.Actor("staff", admin), action, {})
+    except staff.StaffError as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001 -- say so plainly instead of a bare 500; nothing was stored
+        logger.error("[main.py::_admin_shift_press] error | error=%r", exc)
+        return JSONResponse({"error": "That could not be saved. Press the button again."}, status_code=500)
+    if action == "start_shift":
+        await _staff_assign_waiting()                       # the failures nobody holds go to whoever has just come on shift, an admin included
+    return JSONResponse(json.loads(_strict_json({"ok": True, **staff.admin_view(await _staff_state(), admin, datetime.now(timezone.utc))})))
 
 
 @app.post("/control/panel/staff")
 async def control_panel_staff_act(request: Request) -> JSONResponse:
-    """The super user's staff buttons: add, reset a password, disable, finish someone's shift, assign, unassign, mark Done. Needs his session (or the key), a JSON body and a same-origin request."""
+    """The super user's staff buttons: add, reset a password, disable, finish someone's shift, assign, unassign, mark Done, make or unmake an admin. Needs his session (or the key), a JSON body
+    and a same-origin request. A signed-in ADMIN may only start or finish their own shift here."""
     refusal = await _control_refusal(request)
     if refusal is not None:
         return refusal
-    if not _control_caller_is_super(request):
+    admin = None if _control_caller_is_super(request) else await _admin_caller(request)
+    if admin is None and not _control_caller_is_super(request):
         return JSONResponse({"error": "sign in first"}, status_code=401)
     if not control_access.key_matches(CONTROL_KEY, request.headers.get("x-watchdog-control")) and not _is_same_site_json(request):
         return JSONResponse({"error": "a button press must come from the control page itself"}, status_code=403)
@@ -4441,6 +5282,8 @@ async def control_panel_staff_act(request: Request) -> JSONResponse:
     action = payload.get("action")
     if action not in STAFF_PANEL_ACTIONS:
         return JSONResponse({"error": "unknown action"}, status_code=400)
+    if admin is not None:
+        return await _admin_shift_press(admin, action, payload)
     try:
         await _staff_do(staff.SUPER, action, await _panel_staff_args(action, payload))
     except staff.StaffError as error:
@@ -4697,9 +5540,23 @@ async def on_startup() -> None:
         await _restore_proof()
     asyncio.create_task(staleness_checker_loop())
     asyncio.create_task(system_sampler_loop())
+    if ENCODER_FEED is not None:
+        asyncio.create_task(encoder_feed_loop())
+        logger.info("[main.py::on_startup] decision | encoder_feed=on every=%ss", encoder_feed.POLL_SECONDS)
+    if ZOWIE_FEED is not None:
+        asyncio.create_task(encoder_feed_loop(feed=ZOWIE_FEED, pause=zowie_feed.POLL_SECONDS))
+        logger.info("[main.py::on_startup] decision | zowie_feed=on every=%ss (information only)", zowie_feed.POLL_SECONDS)
+    if ENCODER_RELAY is not None:
+        asyncio.create_task(encoder_feed_loop(feed=ENCODER_RELAY))
+        logger.info("[main.py::on_startup] decision | encoder_card=relayed_from_core every=%ss", encoder_feed.POLL_SECONDS)
+    if ZIXI_BASIS is not None:
+        asyncio.create_task(zixi_feed_loop())
+        logger.info("[main.py::on_startup] decision | zixi_feed=%s every=%ss", "read_directly" if ZIXI_FEED is not None else "relayed_from_core", zixi_feed.POLL_SECONDS)
+    await _maintenance_load()
     if _control_enabled():
         await _staff_state()
         asyncio.create_task(staff_sync_loop())
+        asyncio.create_task(maintenance_sync_loop())
     if deadman_enabled():
         asyncio.create_task(deadman_loop())
         logger.info("Dead man's switch enabled: pinging every %ss while the database and the email login work.", DEADMAN_INTERVAL_SECONDS)

@@ -42,6 +42,11 @@ param(
     [string]$SiteCFeedGroup = "224.1.1.1",
     [int[]]$SiteCFeedPorts = @(5004, 5005),
     [string]$SiteCFeedLanPrefix = "192.168.7.",
+    # The encoder reader (the unpublished design notes part 8): this PC reads the four stream encoders on the studio network in the background and puts what it read in the heartbeat (field
+    # `encoder_status`), so the standby has the encoders even while Core is down. $false switches it off here, and it is off by itself while the login file below does not exist.
+    [bool]$EncoderMonitor = $true,
+    [string]$EncoderLoginFile = "C:\ClarixWatchdog\edge\encoder.login",
+    [int]$EncoderPollSeconds = 5,
     [string]$AdmaxRoot = "C:\Program Files (x86)\Unimedia\Admax One2.0",
     # Shared listener token, in a locked-down file beside this script (same design as the main sender).
     [string]$TokenFile = "C:\ClarixWatchdog\edge\watchdog.token"
@@ -382,6 +387,266 @@ function Get-SiteCLogLine {
     return "NOTE: the Site C feed monitor cannot listen ($($Report.error)). The heartbeat says so; nothing else is affected."
 }
 #endregion site_c-feed
+
+#region encoder-reader
+# KEEP THIS REGION IDENTICAL IN BOTH SENDERS (ops/test_edge_senders.py and ops/test_encoder_reader.py check it; edge/tests/Test-EncoderReader.ps1 tests how it behaves).
+# The encoder reader (the unpublished design notes part 8). The four stream encoders answer only on the studio network, which this PC is on. This region reads each one's status page
+# (GET /get_status, the page's own read-only request; nothing else is ever asked) every few seconds IN THE BACKGROUND and puts the newest FINISHED reading of each into the heartbeat
+# (field `encoder_status`), so Core and the standby both learn about the encoders from the one message that already goes to both, even while Core is down.
+# Safe by construction: it only READS; each read runs in its own runspace with a time limit on every request, so a slow or dead encoder can never hold a heartbeat up; every fault is a failed
+# reading and never an exception into the loop; the encoder login comes from a locked-down file (missing means the reader is simply off) and is never logged or sent; and a stream key or a
+# password in a reply is masked HERE, before anything leaves this PC.
+$script:EncoderUnits = [ordered]@{ site_c = "192.168.7.166"; usa_roku = "192.168.7.168"; caribbean_roku = "192.168.7.167"; usa_backup = "192.168.7.169" }
+$script:EncoderState = @{}              # per encoder: the newest finished reading and the read still in flight
+$script:EncoderPool = $null             # the runspaces the reading runs in
+$script:EncoderLog = @{}                # rate-limits the "encoder reader failed" note, like $script:FailureLog does for failures
+$script:EncoderReaderOverride = $null   # tests only: a script block ($Ip) that answers in place of the network, in the foreground
+$script:EncoderStuckSeconds = 30        # a read still not finished after this long is abandoned and counted as failed
+$script:EncoderMaxChars = 60000         # a masked reply longer than this is not sent
+
+function Get-EncoderMd5Hex {
+    # The encoder speaks HTTP Digest, which is MD5: this is the protocol, not a way to keep a secret.
+    param([string]$Text)
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try { return (($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString("x2") }) -join "") }
+    finally { $md5.Dispose() }
+}
+
+function ConvertFrom-EncoderChallenge {
+    # The parameters of a `WWW-Authenticate: Digest ...` header, or $null when it is not one this code can answer (another scheme, no realm or nonce, an algorithm other than MD5).
+    param([string]$Header)
+    $text = ([string]$Header).Trim()
+    if ($text.Length -lt 7 -or $text.Substring(0, 6).ToLowerInvariant() -ne "digest") { return $null }
+    $found = @{}
+    foreach ($m in [regex]::Matches($text.Substring(6), '([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"\\]*)"|([^\s,"]+))')) {
+        $found[$m.Groups[1].Value.ToLowerInvariant()] = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+    }
+    if (-not $found.realm -or -not $found.nonce) { return $null }
+    if ($found.algorithm -and $found.algorithm.ToUpperInvariant() -ne "MD5") { return $null }
+    $qops = @(([string]$found.qop -split ",") | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if ($qops.Count -gt 0 -and $qops -notcontains "auth") { return $null }
+    $found.qop = if ($qops.Count -gt 0) { "auth" } else { "" }
+    return $found
+}
+
+function New-EncoderDigestHeader {
+    # The `Authorization: Digest ...` header that answers $Challenge for one request. Proven against the three real requests captured from the owner's own browser (ops/encoder_fixtures.py).
+    param([string]$User, [string]$Password, [hashtable]$Challenge, [string]$Method, [string]$Uri, [int]$Nc = 1, [string]$Cnonce = "")
+    if (-not $Cnonce) {
+        $bytes = New-Object byte[] 8
+        $rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::new()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $Cnonce = (($bytes | ForEach-Object { $_.ToString("x2") }) -join "")
+    }
+    $count = "{0:x8}" -f $Nc
+    $qop = [string]$Challenge.qop
+    $first = Get-EncoderMd5Hex -Text ($User + ":" + $Challenge.realm + ":" + $Password)
+    $second = Get-EncoderMd5Hex -Text ($Method + ":" + $Uri)
+    $response = if ($qop) { Get-EncoderMd5Hex -Text ($first + ":" + $Challenge.nonce + ":" + $count + ":" + $Cnonce + ":" + $qop + ":" + $second) } else { Get-EncoderMd5Hex -Text ($first + ":" + $Challenge.nonce + ":" + $second) }
+    $parts = @(('username="' + $User + '"'), ('realm="' + $Challenge.realm + '"'), ('nonce="' + $Challenge.nonce + '"'), ('uri="' + $Uri + '"'), ('response="' + $response + '"'))
+    if ($qop) { $parts += "qop=$qop"; $parts += "nc=$count"; $parts += ('cnonce="' + $Cnonce + '"') }
+    return "Digest " + ($parts -join ", ")
+}
+
+function Hide-EncoderUrl {
+    # An address that can carry a stream key keeps its scheme, its host and port and (for a push) the name of the application, and loses the key and any query. SRT and multicast
+    # addresses keep scheme, host and port only.
+    param([string]$Url)
+    $m = [regex]::Match(([string]$Url).Trim(), '^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#\s]*)([^?#\s]*)')
+    if (-not $m.Success) { return $Url }
+    $scheme = $m.Groups[1].Value.ToLowerInvariant()
+    $server = $m.Groups[2].Value
+    $path = $m.Groups[3].Value
+    if (@("rtmp", "rtmps", "rtmpt", "http", "https", "rtsp") -contains $scheme) {
+        $parts = @($path.Split("/") | Where-Object { $_ -ne "" })
+        if ($parts.Count -ge 2) { return ($scheme + "://" + $server + "/" + $parts[0] + "/KEY-MASKED") }
+        if ($parts.Count -eq 1) { return ($scheme + "://" + $server + "/KEY-MASKED") }
+        return ($scheme + "://" + $server)
+    }
+    return ($scheme + "://" + $server + $path)
+}
+
+function ConvertTo-EncoderMaskedXml {
+    # The status reply with what the dashboard never reads taken out (most of its size) and every key and password hidden. Masking twice changes nothing.
+    param([string]$Xml)
+    if ([string]::IsNullOrEmpty($Xml)) { return "" }
+    $text = $Xml
+    foreach ($name in @("hls_cache", "hls_mp4_cache", "hls_push_speeds", "trtc_status", "disk", "disk_list", "user", "g4", "wifi", "lan_dhcp")) {
+        $text = [regex]::Replace($text, ('(?s)<' + $name + '\b[^>]*?(?:/>|>.*?</' + $name + '>)'), "")
+    }
+    $text = [regex]::Replace($text, '(?s)<(?<t>ts_url0|flv_url0|fmp4_url0)\b[^>]*>.*?</\k<t>>', "")
+    $text = [regex]::Replace($text, '(?s)<(?<t>total_size|left_pics|packs)\b[^>]*>[^<]*</\k<t>>', "")
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups["open"].Value + (Hide-EncoderUrl -Url $m.Groups["v"].Value) + $m.Groups["close"].Value }
+    $text = [regex]::Replace($text, '(?s)(?<open><(?<t>[A-Za-z_][A-Za-z0-9_]*url[A-Za-z0-9_]*)\b[^>]*>)(?<v>[^<]*)(?<close></\k<t>>)', $evaluator)
+    $text = [regex]::Replace($text, '(?s)(?<open><(?<t>[A-Za-z_][A-Za-z0-9_]*(?:pass|pwd|token|secret|usersig)[A-Za-z0-9_]*)\b[^>]*>)(?<v>[^<]+)(?<close></\k<t>>)', '${open}MASKED${close}')
+    $text = [regex]::Replace($text, '>\s+<', '><')
+    return $text
+}
+
+function Read-EncoderLogin {
+    # @{ user; password } from a one-line file "user:password" (the user is everything before the first colon), or $null: no file, an empty file or a line with no colon means the reader is off.
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $line = (([string](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if ([string]::IsNullOrWhiteSpace($line)) { return $null }
+        $at = $line.IndexOf(":")
+        if ($at -lt 1 -or $at -ge ($line.Length - 1)) { return $null }
+        return @{ user = $line.Substring(0, $at).Trim(); password = $line.Substring($at + 1).TrimEnd("`r", "`n") }
+    }
+    catch { return $null }
+}
+
+function Invoke-EncoderGet {
+    # One GET with a time limit and a size limit. Returns @{ status; header (WWW-Authenticate); body; tooBig }; throws only when nothing answered at all.
+    param([string]$Url, [string]$Authorization = "", [int]$TimeoutMs = 4000, [int]$MaxBytes = 262144)
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Method = "GET"
+    $request.Timeout = $TimeoutMs
+    $request.ReadWriteTimeout = $TimeoutMs
+    $request.AllowAutoRedirect = $false
+    $request.KeepAlive = $false
+    $request.Proxy = $null
+    $request.Accept = "application/xml, text/xml, */*"
+    $request.Headers.Add("X-Requested-With", "XMLHttpRequest")
+    if ($Authorization) { $request.Headers.Add("Authorization", $Authorization) }
+    try { $response = $request.GetResponse() }
+    catch [System.Net.WebException] {
+        if ($null -eq $_.Exception.Response) { throw }
+        $response = $_.Exception.Response
+    }
+    try {
+        $status = [int]$response.StatusCode
+        $header = [string]$response.Headers["WWW-Authenticate"]
+        $memory = New-Object System.IO.MemoryStream
+        $stream = $response.GetResponseStream()
+        $buffer = New-Object byte[] 8192
+        while ($memory.Length -le $MaxBytes) {
+            $got = $stream.Read($buffer, 0, $buffer.Length)
+            if ($got -le 0) { break }
+            $memory.Write($buffer, 0, $got)
+        }
+        $big = $memory.Length -gt $MaxBytes
+        return @{ status = $status; header = $header; body = [Text.Encoding]::UTF8.GetString($memory.ToArray()); tooBig = $big }
+    }
+    finally { $response.Close() }
+}
+
+function Read-EncoderStatus {
+    # One encoder, one reading: @{ ok; xml (masked); reason }. The first request (no login) gets the challenge, the second answers it, and both name exactly the same address. Never throws.
+    param([string]$Ip, [string]$User, [string]$Password, [int]$Port = 80, [int]$TimeoutMs = 4000)
+    $uri = "/get_status?_=" + [int64]([DateTime]::UtcNow - (New-Object DateTime 1970, 1, 1)).TotalMilliseconds
+    $url = "http://" + $Ip + ":" + $Port + $uri
+    try {
+        $reply = Invoke-EncoderGet -Url $url -TimeoutMs $TimeoutMs
+        if ($reply.status -eq 401) {
+            $challenge = ConvertFrom-EncoderChallenge -Header $reply.header
+            if ($null -eq $challenge) { return @{ ok = $false; xml = ""; reason = "login challenge not understood" } }
+            $reply = Invoke-EncoderGet -Url $url -Authorization (New-EncoderDigestHeader -User $User -Password $Password -Challenge $challenge -Method "GET" -Uri $uri) -TimeoutMs $TimeoutMs
+            if ($reply.status -eq 401) { return @{ ok = $false; xml = ""; reason = "login refused" } }
+        }
+        if ($reply.status -ne 200) { return @{ ok = $false; xml = ""; reason = ("HTTP " + $reply.status) } }
+        if ($reply.tooBig) { return @{ ok = $false; xml = ""; reason = "reply too large" } }
+        if ($reply.body.IndexOf("<status") -lt 0) { return @{ ok = $false; xml = ""; reason = "not a status page" } }
+        $masked = ConvertTo-EncoderMaskedXml -Xml $reply.body
+        if ($masked.Length -gt $script:EncoderMaxChars) { return @{ ok = $false; xml = ""; reason = "reply too large" } }
+        return @{ ok = $true; xml = $masked; reason = "" }
+    }
+    catch { return @{ ok = $false; xml = ""; reason = "unreachable" } }
+}
+
+function Get-EncoderRunspaceScript {
+    # A runspace starts empty, so the script it runs carries the functions the read needs, then reads and stamps the moment it finished on the same stopwatch Get-MonotonicSeconds uses.
+    $names = @("Get-EncoderMd5Hex", "ConvertFrom-EncoderChallenge", "New-EncoderDigestHeader", "Invoke-EncoderGet", "Hide-EncoderUrl", "ConvertTo-EncoderMaskedXml", "Read-EncoderStatus")
+    $text = ($names | ForEach-Object { "function " + $_ + " {`n" + (Get-Command -Name $_ -CommandType Function).ScriptBlock.ToString() + "`n}" }) -join "`n"
+    $text += "`n" + '$script:EncoderMaxChars = 60000' + "`n"
+    $text += '$result = Read-EncoderStatus -Ip $args[0] -User $args[1] -Password $args[2] -Port $args[3] -TimeoutMs $args[4]' + "`n"
+    $text += '$result.finished = [double][System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency' + "`n"
+    $text += '$result' + "`n"
+    return $text
+}
+
+function Start-EncoderRead {
+    param([string]$Ip, $Login, [int]$Port, [int]$TimeoutMs)
+    if ($null -eq $script:EncoderPool) {
+        $script:EncoderPool = [runspacefactory]::CreateRunspacePool(1, 4)
+        $script:EncoderPool.Open()
+    }
+    $shell = [powershell]::Create()
+    $shell.RunspacePool = $script:EncoderPool
+    [void]$shell.AddScript((Get-EncoderRunspaceScript)).AddArgument($Ip).AddArgument([string]$Login.user).AddArgument([string]$Login.password).AddArgument($Port).AddArgument($TimeoutMs)
+    return @{ shell = $shell; handle = $shell.BeginInvoke() }
+}
+
+function Complete-EncoderRead {
+    # The finished result of a read in flight, or $null while it is still going. A read stuck longer than EncoderStuckSeconds is abandoned and answers as failed.
+    param($Run, [double]$ElapsedSeconds)
+    if (-not $Run.handle.IsCompleted) {
+        if ($ElapsedSeconds -lt $script:EncoderStuckSeconds) { return $null }
+        try { $Run.shell.Stop() } catch { }
+        try { $Run.shell.Dispose() } catch { }
+        return @{ ok = $false; xml = ""; reason = "reader stuck"; finished = (Get-MonotonicSeconds) }
+    }
+    try {
+        $output = $Run.shell.EndInvoke($Run.handle)
+        $item = if ($output.Count -gt 0) { $output[$output.Count - 1] } else { $null }
+        # A hashtable is also a PSObject, and .BaseObject on a hashtable is a key lookup that finds nothing: only a wrapped value is unwrapped.
+        if ($item -isnot [hashtable] -and $item -is [System.Management.Automation.PSObject]) { $item = $item.BaseObject }
+        if ($item -isnot [hashtable]) { return @{ ok = $false; xml = ""; reason = "reader fault"; finished = (Get-MonotonicSeconds) } }
+        return $item
+    }
+    catch { return @{ ok = $false; xml = ""; reason = "reader fault"; finished = (Get-MonotonicSeconds) } }
+    finally { try { $Run.shell.Dispose() } catch { } }
+}
+
+function Get-EncoderStatusReport {
+    # The `encoder_status` field of the heartbeat: the newest FINISHED reading of each encoder (a read still in flight is not in it), or $null when there is no login or nothing has finished yet.
+    # Each call collects what has finished and starts the next read of an encoder once EncoderPollSeconds have passed since it started; it never waits for the network.
+    param($Login, [double]$MonoSeconds, [int]$PollSeconds = 5, [int]$Port = 80, [int]$TimeoutMs = 4000)
+    if ($null -eq $Login) { return $null }
+    $units = @{}
+    foreach ($key in @($script:EncoderUnits.Keys)) {
+        if (-not $script:EncoderState.ContainsKey($key)) { $script:EncoderState[$key] = @{ n = 0; has = $false; ok = $false; reason = ""; xml = ""; finished = 0.0; started = -1000000.0; run = $null } }
+        $state = $script:EncoderState[$key]
+        if ($null -ne $state.run) {
+            $done = Complete-EncoderRead -Run $state.run -ElapsedSeconds ($MonoSeconds - $state.started)
+            if ($null -ne $done) {
+                $state.run = $null
+                $state.n = $state.n + 1
+                $state.has = $true
+                $state.ok = [bool]$done.ok
+                $state.reason = [string]$done.reason
+                $state.xml = [string]$done.xml
+                $state.finished = if ($done.ContainsKey("finished")) { [double]$done.finished } else { $MonoSeconds }
+            }
+        }
+        if ($null -eq $state.run -and ($MonoSeconds - $state.started) -ge $PollSeconds) {
+            $state.started = $MonoSeconds
+            if ($null -ne $script:EncoderReaderOverride) {
+                try { $result = & $script:EncoderReaderOverride $script:EncoderUnits[$key] }
+                catch { $result = @{ ok = $false; xml = ""; reason = "reader fault" } }
+                $state.n = $state.n + 1
+                $state.has = $true
+                $state.ok = [bool]$result.ok
+                $state.reason = [string]$result.reason
+                $state.xml = [string]$result.xml
+                $state.finished = $MonoSeconds
+            }
+            else {
+                try { $state.run = Start-EncoderRead -Ip $script:EncoderUnits[$key] -Login $Login -Port $Port -TimeoutMs $TimeoutMs }
+                catch { $state.run = $null; $state.n = $state.n + 1; $state.has = $true; $state.ok = $false; $state.reason = "reader fault"; $state.xml = ""; $state.finished = $MonoSeconds }
+            }
+        }
+        if ($state.has) {
+            $unit = @{ n = $state.n; ok = $state.ok; age_seconds = [math]::Round([math]::Max($MonoSeconds - $state.finished, 0), 1) }
+            if ($state.ok) { $unit.xml = $state.xml } else { $unit.reason = $state.reason }
+            $units[$key] = $unit
+        }
+    }
+    if ($units.Count -eq 0) { return $null }
+    return @{ version = 1; units = $units }
+}
+#endregion encoder-reader
 
 #region engine-activity
 # Measured on air 2026-10-10: Insta engines used 1.0-1.6 cores and AdMax engines 0.8-1.2 cores,
@@ -803,6 +1068,14 @@ function Start-HeartbeatLoop {
     }
     Write-Log "Token file loaded from $TokenFile (value not logged)."
 
+    # The encoder login (a one-line file "user:password", locked down like the token file). Without it the encoder reader is simply off; the heartbeat is not affected either way.
+    $EncoderLogin = $null
+    if ($EncoderMonitor) {
+        $EncoderLogin = Read-EncoderLogin -Path $EncoderLoginFile
+        if ($null -eq $EncoderLogin) { Write-Log "NOTE: the encoder reader is off: no usable login in $EncoderLoginFile (the heartbeat is not affected)." }
+        else { Write-Log "Encoder reader on: the four encoders are read every ${EncoderPollSeconds}s with the login from $EncoderLoginFile (value not logged)." }
+    }
+
     while ($true) {
         try {
             if ((Get-Date).Date -ne $script:LogPruneDay) {
@@ -828,6 +1101,16 @@ function Start-HeartbeatLoop {
                 $fields.site_c_feed = $site_c
                 $site_cLine = Get-SiteCLogLine -Report $site_c
                 if ($site_cLine) { Write-Log $site_cLine }
+            }
+            if ($EncoderMonitor -and $null -ne $EncoderLogin) {
+                try {
+                    $encoderReport = Get-EncoderStatusReport -Login $EncoderLogin -MonoSeconds (Get-MonotonicSeconds) -PollSeconds $EncoderPollSeconds
+                    if ($null -ne $encoderReport) { $fields.encoder_status = $encoderReport }
+                }
+                catch {
+                    $decision = Get-FailureLogDecision -State $script:EncoderLog -MonoSeconds (Get-MonotonicSeconds)
+                    if ($decision.log) { Write-Log "NOTE: the encoder reader failed ($($_.Exception.Message)); the heartbeat goes without it ($($decision.suppressed) more since the last note)." }
+                }
             }
             $payload = $fields | ConvertTo-Json -Depth 5 -Compress
 

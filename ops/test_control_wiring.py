@@ -37,7 +37,7 @@ login = importlib.import_module("app.control_login")
 
 T0 = datetime(2026, 10, 25, 14, 30, 0, tzinfo=timezone.utc)
 H, V = control.CORE, control.VPS
-SETTINGS = ("SUPER_USER", "SUPER_PASSWORD_HASH", "_peer_request", "_login_throttle", "_login_slots", "_control_rate", "SMTP_HOST", "SMTP_USER", "SMTP_PASS", "ALERT_EMAIL_FROM", "ALERT_EMAIL_TO", "SUPER_EMAIL_TO", "CONTROL_NOTICE_TO", "PUSH_URL", "SUPER_PUSH_URL",
+SETTINGS = ("SUPER_USER", "SUPER_PASSWORD_HASH", "_peer_request", "_login_throttle", "_login_slots", "_control_rate", "_control_session_rate", "SMTP_HOST", "SMTP_USER", "SMTP_PASS", "ALERT_EMAIL_FROM", "ALERT_EMAIL_TO", "SUPER_EMAIL_TO", "CONTROL_NOTICE_TO", "PUSH_URL", "SUPER_PUSH_URL",
             "IS_STANDBY", "NODE", "PRIMARY_URL", "CONTROL_KEY", "WATCH", "DB_PATH", "ROLE")
 
 
@@ -300,62 +300,69 @@ class CommandTests(Wiring):
 
 
 class NoticeTests(Wiring):
+    """His rule, 2026-11-23: "do not send an e-mail when I turn off access". Switching access OFF or ON mails nobody: not the support mailbox, not the super user."""
+
     def sent_subjects(self):
         return [next(line for line in text.splitlines() if line.lower().startswith("subject:")) for _, text in FakeSmtp.sent]
-
-    def test_the_offline_mail_goes_once_to_support_only(self):
-        self.switch_off()
-        for _ in range(3):
-            run(listener.control_notice_step())
-        self.assertEqual([recipients for recipients, _ in FakeSmtp.sent], [["support@x.test"]])
-        self.assertIn("Service is OFFLINE", self.sent_subjects()[0])
-        self.assertIsNone(listener.CONTROL["state"].pending_notice)
-        self.assertEqual(self.stored_pending(), "")
 
     def stored_pending(self):
         return listener._read_state("control_pending")
 
-    def test_the_back_mail_follows_once_and_says_how_long(self):
+    def test_switching_access_off_mails_nobody_and_queues_nothing(self):
+        FakeSmtp.sent.clear()
+        self.assertEqual(self.switch_off(), ["access_off"])
+        self.assertIsNone(listener.CONTROL["state"].pending_notice)
+        self.assertEqual(self.stored_pending(), "")
+        for _ in range(3):
+            self.assertIsNone(run(listener.control_notice_step()))
+        run(listener._announce_to_super_user(["access_off"]))
+        self.assertEqual(FakeSmtp.sent, [])
+
+    def test_switching_access_back_on_mails_nobody_either(self):
         self.switch_off()
-        run(listener.control_notice_step())
         FakeSmtp.sent.clear()
         run(listener.apply_control_command({"access": "on"}, True, T0 + timedelta(minutes=130)))
-        for _ in range(2):
-            run(listener.control_notice_step())
-        self.assertEqual(len(FakeSmtp.sent), 1)
-        self.assertIn("Service is back", self.sent_subjects()[0])
-
-    def test_a_mail_server_outage_delays_the_mail_and_never_loses_or_doubles_it(self):
-        self.switch_off()
-        FakeSmtp.down = True
-        self.assertIsNone(run(listener.control_notice_step()))
-        self.assertEqual(listener.CONTROL["state"].pending_notice, "offline")
-        FakeSmtp.down = False
-        self.assertEqual(run(listener.control_notice_step()), "offline")
-        self.assertIsNone(run(listener.control_notice_step()))
-        self.assertEqual(len(FakeSmtp.sent), 1)
-
-    def test_a_queued_mail_survives_a_restart(self):
-        self.switch_off()
-        listener.CONTROL["state"] = control.ControlState()
-        run(listener._load_control())
-        self.assertEqual(run(listener.control_notice_step()), "offline")
-
-    def test_a_node_told_not_to_notify_sends_nothing(self):
-        self.switch_off(notify=False)
+        self.assertTrue(listener.CONTROL["state"].access_on)
+        self.assertIsNone(listener.CONTROL["state"].pending_notice)
+        run(listener._announce_to_super_user(["access_on"]))
         self.assertIsNone(run(listener.control_notice_step()))
         self.assertEqual(FakeSmtp.sent, [])
 
-    def test_without_a_notice_address_the_mail_stays_queued(self):
-        self.switch_off()
-        listener.CONTROL_NOTICE_TO = ""
-        self.assertIsNone(run(listener.control_notice_step()))
-        self.assertEqual(listener.CONTROL["state"].pending_notice, "offline")
+    def test_the_caller_cannot_ask_for_a_mail_the_notify_flag_is_ignored_for_access(self):
+        for notify in (True, False):
+            listener.CONTROL["state"] = control.ControlState()
+            run(listener.apply_control_command({"access": "off"}, notify, T0))
+            self.assertIsNone(listener.CONTROL["state"].pending_notice, notify)
 
-    def test_the_super_user_is_told_of_every_change(self):
+    def test_a_notice_queued_before_the_rule_is_cleared_and_never_sent(self):
+        run(listener.apply_control_command({"access": "off"}, False, T0))
+        listener.CONTROL["state"] = control.dataclass_replace(listener.CONTROL["state"], pending_notice="offline") if hasattr(control, "dataclass_replace") else __import__("dataclasses").replace(listener.CONTROL["state"], pending_notice="offline")
+        run(listener._store_control(listener.CONTROL["state"]))
+        FakeSmtp.sent.clear()
+        self.assertEqual(listener.CONTROL["state"].pending_notice, "offline")
+        self.assertIsNone(run(listener.control_notice_step()))
+        self.assertEqual(FakeSmtp.sent, [])                                                   # an upgraded node that was switched off must not send an old "offline" mail when it starts
+        self.assertIsNone(listener.CONTROL["state"].pending_notice)
+        self.assertEqual(self.stored_pending(), "")
+
+    def test_a_stale_notice_is_cleared_even_when_there_is_no_notice_address_or_the_mail_server_is_down(self):
+        run(listener.apply_control_command({"access": "off"}, False, T0))
+        listener.CONTROL["state"] = __import__("dataclasses").replace(listener.CONTROL["state"], pending_notice="restored")
+        listener.CONTROL_NOTICE_TO = ""
+        FakeSmtp.down = True
+        self.assertIsNone(run(listener.control_notice_step()))
+        self.assertIsNone(listener.CONTROL["state"].pending_notice)
+
+    def test_the_preferred_node_change_still_mails_the_super_user_and_only_that(self):
         effects = run(listener.apply_control_command({"access": "off", "preferred": "VPS"}, True, T0))
         subjects = [message.subject for message in listener._super_user_messages(effects, listener.CONTROL["state"])]
-        self.assertEqual(subjects, ["[Watchdog] Service is OFFLINE", "[Watchdog] Preferred node is now VPS"])
+        self.assertEqual(subjects, ["[Watchdog] Preferred node is now VPS"])
+
+    def test_the_off_button_does_not_promise_a_mail(self):
+        page = access.panel_page()
+        press = next(line for line in page.splitlines() if 'press("off",' in line)
+        self.assertNotIn("mail", press.lower())
+        self.assertIn("Switch access OFF? Users lose the dashboard and all alerts; everyone except you.", press)
 
 
 class GateTests(Wiring):
@@ -495,7 +502,7 @@ class HandlerTests(Wiring):
         right = run(listener.control_session(FakeRequest({}, self.body(key=KEY))))
         self.assertEqual(right.status_code, 200)
         cookie = right.headers["Set-Cookie"]
-        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=3600", "Secure"):
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=180", "Secure"):
             self.assertIn(part, cookie)
         token = cookie.split(";")[0].split("=", 1)[1]
         self.assertTrue(access.verify_session(KEY, token, datetime.now(timezone.utc), listener._session_generation()))
@@ -670,7 +677,7 @@ class LoginTests(Wiring):
         reply = self.attempt()
         self.assertEqual(reply.status_code, 200)
         cookie = reply.headers["Set-Cookie"]
-        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=3600"):
+        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=180"):
             self.assertIn(part, cookie)
         token = cookie.split(";")[0].split("=", 1)[1]
         self.assertTrue(access.verify_session(KEY, token, datetime.now(timezone.utc), listener._session_generation()))
@@ -723,21 +730,23 @@ class LoginTests(Wiring):
 
 
 class DashboardLinkTests(Wiring):
-    """The little Sign in on the dashboards: 'Sign in' for everyone, 'Control panel' once signed in, nothing where the control phase is off."""
+    """The way in from the dashboards. His request (2026-11-17): the plain 'Sign in' is no longer in the toolbar; a visitor sees a quiet 'Support' link at the very foot of the page (it leads to
+    the same sign-in page), 'Control panel' once signed in, nothing where the control phase is off."""
     PAGE = "<html><body class='x'><p>live status</p></body></html>"
 
     def signed_in(self):
         token = access.issue_session(KEY, datetime.now(timezone.utc), 3600, listener._session_generation())
         return FakeRequest({"cookie": f"{listener.CONTROL_COOKIE}={token}"})
 
-    def test_everyone_sees_a_quiet_sign_in_link_that_leads_to_the_sign_in_page(self):
+    def test_a_page_with_no_toolbar_place_gets_a_quiet_support_pill_that_leads_to_the_sign_in_page(self):
         page = listener._with_super_link(self.PAGE, FakeRequest({}))
         self.assertIn('href="/control/login"', page)
-        self.assertIn(">Sign in</a>", page)
+        self.assertIn(">Support</a>", page)
+        self.assertNotIn(">Sign in</a>", page)
         self.assertNotIn("/control/panel", page)
         self.assertEqual(page.count("wd-super\" href"), 1)
         self.assertTrue(page.endswith("</body></html>"))
-        self.assertLess(page.index("live status"), page.index("Sign in"))
+        self.assertLess(page.index("live status"), page.index("Support"))
         self.assertIn("<p>live status</p>", page)                        # the page itself is untouched
 
     def test_once_signed_in_the_link_becomes_the_control_panel(self):
@@ -745,11 +754,12 @@ class DashboardLinkTests(Wiring):
         self.assertIn('href="/control/panel"', page)
         self.assertIn(">Control panel</a>", page)
         self.assertNotIn(">Sign in</a>", page)
+        self.assertNotIn("Support", page)
 
-    def test_a_wrong_or_old_session_still_shows_sign_in(self):
+    def test_a_wrong_or_old_session_still_shows_the_support_link(self):
         for cookie in (f"{listener.CONTROL_COOKIE}=v1.9999999999." + "0" * 64, f"{listener.CONTROL_COOKIE}=garbage", "other=1"):
             page = listener._with_super_link(self.PAGE, FakeRequest({"cookie": cookie}))
-            self.assertIn(">Sign in</a>", page)
+            self.assertIn(">Support</a>", page)
 
     def test_nothing_is_added_where_the_control_phase_is_off(self):
         listener.CONTROL_KEY = ""
@@ -757,18 +767,21 @@ class DashboardLinkTests(Wiring):
 
     TOOLBAR_PAGE = "<html><body><div class='toolbar'><button>a</button><!--staff-link--><span class='spacer'></span></div><p>live status</p></body></html>"
 
-    def test_the_link_sits_in_the_toolbar_where_the_buttons_are_and_nowhere_else(self):
+    def test_a_visitor_has_no_plain_sign_in_in_the_toolbar_and_one_support_link_at_the_foot(self):
         page = listener._with_super_link(self.TOOLBAR_PAGE, FakeRequest({}))
-        self.assertIn('<a class="staff-link" href="/control/login">Sign in</a>', page)
+        self.assertNotIn('<a class="staff-link" href="/control/login">', page)          # gone from the toolbar (his request, 2026-11-17)
+        self.assertIn('<a class="wd-support" href="/control/login">Support</a>', page)
         self.assertNotIn("<!--staff-link-->", page)
         self.assertNotIn("wd-super", page)                                # no floating pill as well
         self.assertEqual(page.count("/control/login"), 1)
-        self.assertLess(page.index("staff-link"), page.index("live status"))
+        self.assertLess(page.index("live status"), page.index("wd-support"))              # after all the content, at the foot
+        self.assertLess(page.index("<div class='toolbar'>"), page.index("live status"))
 
     def test_signed_in_the_toolbar_link_is_the_control_panel(self):
         page = listener._with_super_link(self.TOOLBAR_PAGE, self.signed_in())
         self.assertIn('<a class="staff-link" href="/control/panel">Control panel</a>', page)
         self.assertNotIn(">Sign in</a>", page)
+        self.assertNotIn("wd-support", page)
 
     def test_where_the_control_phase_is_off_the_place_is_emptied_and_nothing_is_offered(self):
         listener.CONTROL_KEY = ""
@@ -781,7 +794,9 @@ class DashboardLinkTests(Wiring):
             raw = render("k" * 64)
             self.assertEqual(raw.count(listener.STAFF_LINK_MARKER), 1)
             page = listener._with_super_link(raw, FakeRequest({}))
-            self.assertIn('<a class="staff-link" href="/control/login">Sign in</a>', page)
+            self.assertEqual(page.count('<a class="wd-support" href="/control/login">Support</a>'), 1)
+            self.assertNotIn('<a class="staff-link" href="/control/login">', page)
+            self.assertNotIn(">Sign in</a>", page)
             self.assertNotIn("wd-super", page)
             self.assertNotIn(listener.STAFF_LINK_MARKER, page)
             self.assertIn(".toolbar a.staff-link", page)                  # it is styled like the toolbar's buttons, with a 44 px touch target
@@ -789,13 +804,13 @@ class DashboardLinkTests(Wiring):
     def test_a_page_without_a_body_end_still_gets_the_link_at_its_end(self):
         page = listener._with_super_link("<p>no body tag</p>", FakeRequest({}))
         self.assertTrue(page.startswith("<p>no body tag</p>"))
-        self.assertIn(">Sign in</a>", page)
+        self.assertIn(">Support</a>", page)
 
     def test_it_sits_beside_the_off_banner_without_disturbing_it(self):
         self.switch_off()
         page = listener._with_super_link(listener._with_banner(self.PAGE), FakeRequest({}))
         self.assertIn("ACCESS OFF since", page)
-        self.assertIn(">Sign in</a>", page)
+        self.assertIn(">Support</a>", page)
 
     def test_both_dashboard_handlers_take_the_request_so_they_can_tell_who_is_signed_in(self):
         import inspect
@@ -949,7 +964,7 @@ class FakePeer:
             return 200, self.view(listener.CONTROL["state"])
         state, effects = self.state, []
         if "access" in payload:
-            change = control.set_access(state, control.parse_access(payload["access"]), T0, payload.get("notify", True))
+            change = control.set_access(state, control.parse_access(payload["access"]), T0, False)            # the real handler ignores the notify flag for access (2026-11-23), so the double does too
             state, effects = change.state, effects + list(change.effects)
         if "preferred" in payload:
             change = control.set_preferred(state, control.parse_preferred(payload["preferred"]), T0)
@@ -1001,24 +1016,24 @@ class PanelTests(Wiring):
         self.assertEqual(content["peer"]["reachable"], False)
         self.assertEqual(content["self"]["node"], H)
 
-    def test_off_sets_both_nodes_and_this_node_announces_it_once(self):
+    def test_off_sets_both_nodes_and_sends_no_mail_from_either(self):
         reply = self.act("off")
         self.assertEqual(reply.status_code, 200, reply.content)
         self.assertTrue(reply.content["ok"])
         self.assertFalse(listener.CONTROL["state"].access_on)
         self.assertFalse(self.peer.state.access_on)
-        self.assertEqual(listener.CONTROL["state"].pending_notice, "offline")
+        self.assertIsNone(listener.CONTROL["state"].pending_notice)
         self.assertIsNone(self.peer.state.pending_notice)
         self.assertEqual([c for c in self.peer.calls if c[0] == "POST"][0][2], {"access": "off", "notify": False})
         self.assertIn("OFF on both nodes", " ".join(reply.content["messages"]))
-        self.assertEqual(sum("Service is OFFLINE" in text for _, text in FakeSmtp.sent), 1)           # the super user's own announcement
+        self.assertEqual(sum("OFFLINE" in text for _, text in FakeSmtp.sent), 0)                   # no mail about it from either node (his rule, 2026-11-23)
 
-    def test_when_the_other_node_is_the_alerting_one_it_announces(self):
+    def test_when_the_other_node_is_the_alerting_one_nothing_is_queued_on_either(self):
         self.as_standby()
         self.peer = FakePeer(H)
         listener._peer_request = self.peer.request
         self.act("off")
-        self.assertEqual(self.peer.state.pending_notice, "offline")
+        self.assertIsNone(self.peer.state.pending_notice)
         self.assertIsNone(listener.CONTROL["state"].pending_notice)
 
     def test_on_restores_both_nodes(self):

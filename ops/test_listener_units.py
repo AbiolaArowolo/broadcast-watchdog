@@ -513,8 +513,8 @@ class DashboardPageTests(unittest.TestCase):
     def test_dashboard_header_and_alarm_assets_are_current(self):
         page = listener.render_dashboard_html(TEST_TOKEN)
         self.assertIn("<h1 id=\"page-title\">Clarix Watchdog</h1>", page)
-        self.assertIn("class=\"logo-svg\"", page)
-        self.assertIn("cyber-eye", page)
+        self.assertIn("class=\"logo-svg dog\"", page)                         # the Watchdog dog (app/brand.py) is the logo
+        self.assertIn("dog-eyes", page)                                       # and its eyes blink
         self.assertIn("620", page)
         self.assertIn("1240", page)
         self.assertNotIn("MCR PRIMARY", page)
@@ -595,11 +595,21 @@ class DashboardPageTests(unittest.TestCase):
         self.assertNotIn(".topology-wrap, .topology-detail { display:none; }", page)
         self.assertNotIn("innerHTML", page)
 
-    def test_header_bulldog_is_the_shared_mark(self):
+    def test_header_dog_is_the_shared_mark(self):
+        """His request, 2026-11-23: the Watchdog dog is the logo everywhere. The header, the loading cover and the offline screen draw it from app/brand.py; the Bulldog is gone."""
         page = listener.render_dashboard_html(TEST_TOKEN)
-        self.assertEqual(page.count('class="logo-svg"'), 1)
-        self.assertEqual(page.count('class="loader-dog"'), 1)
-        self.assertIn("M25,40 L95,40 L105,65", page)  # the head outline, from the single BULLDOG_BODY
+        self.assertEqual(page.count('class="logo-svg dog"'), 1)
+        self.assertEqual(page.count('class="loader-dog dog"'), 1)
+        self.assertIn("M28 20 L36 48 L30 62", page)                      # the head outline, from the single drawing in brand.py
+        self.assertNotIn("M25,40 L95,40 L105,65", page)                  # the old Bulldog outline
+        self.assertNotIn("bd-lines", page)
+        self.assertNotIn("cyber-eye", page)
+        ids = re.findall(r'id="(dg-bg-[a-z]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)), "every dog on a page has its own gradient id")
+        offline = listener.OFFLINE_HTML
+        self.assertEqual(offline.count('class="off-dog dog"'), 1)
+        self.assertNotIn("bd-lines", offline)
+        self.assertNotIn("cyber-eye", offline)
 
     def test_topology_page_uses_stream_not_status_polling(self):
         page = listener.render_topology_html(TEST_TOKEN)
@@ -1082,11 +1092,11 @@ class ClockOffsetTests(unittest.TestCase):
 
 
 class AlertEmailLogoTests(unittest.TestCase):
-    """Every alert email carries the Clarix Watchdog (Bulldog) logo, attached inline so it shows even
-    where remote images are blocked. (The small picture beside an email in an inbox is the sending
-    account's own profile photo; no email content can change that.)"""
+    """His rule, 2026-12-08: no Watchdog email carries the icon picture any more (mail apps showed it as an attachment), EXCEPT the weekly report, which keeps its
+    logo. Every listener mail (alarms, recovery notices, matrix and encoder notices, the standby's mails) is built by build_alert_message, so these tests cover
+    all of them. (The small picture beside an email in an inbox is the sending account's own profile photo; no email content can change that.)"""
 
-    def sent_messages(self, kinds):
+    def sent_messages(self, senders):
         import email
         import smtplib as real_smtplib
         captured = []
@@ -1114,34 +1124,46 @@ class AlertEmailLogoTests(unittest.TestCase):
         listener.smtplib.SMTP = FakeSMTP
         listener.SMTP_HOST, listener.SMTP_USER, listener.SMTP_PASS, listener.ALERT_EMAIL_TO = "smtp.test", "u", "p", "ops@example.test"
         try:
-            for kind in kinds:
-                listener.send_alert_email("MAIN - USA", kind, "A summary sentence.", [("Root Cause", "Paused/Frozen > 60s")], subject_extra="x")
+            for send in senders:
+                send()
         finally:
             listener.smtplib.SMTP, listener.SMTP_HOST, listener.SMTP_USER, listener.SMTP_PASS, listener.ALERT_EMAIL_TO = saved
             assert listener.smtplib is real_smtplib
         return captured
 
-    def test_every_kind_of_alert_email_carries_the_logo_inline(self):
+    def assert_no_picture(self, message):
+        """Only a text part and an HTML part: no image, nothing a mail app could list as an attachment, and no HTML pointing at a picture that is not there."""
+        parts = [p for p in message.walk() if not p.is_multipart()]
+        self.assertEqual(message.get_content_type(), "multipart/alternative")
+        self.assertEqual(sorted(p.get_content_type() for p in parts), ["text/html", "text/plain"])
+        self.assertFalse([p for p in parts if p.get_content_maintype() == "image"])
+        self.assertFalse([p for p in parts if p["Content-Disposition"] or p.get_filename()])
+        html = next(p for p in parts if p.get_content_type() == "text/html").get_payload(decode=True).decode("utf-8")
+        self.assertNotIn("cid:", html)
+        self.assertNotIn("<img", html)
+        return parts, html
+
+    def test_no_kind_of_alert_email_carries_the_icon(self):
         kinds = ("critical", "warning", "heartbeat lost", "heartbeat recovered", "instances restored", "info")
-        messages = self.sent_messages(kinds)
+        messages = self.sent_messages([
+            (lambda kind=kind: listener.send_alert_email("MAIN - USA", kind, "A summary sentence.", [("Root Cause", "Paused/Frozen > 60s")], subject_extra="x"))
+            for kind in kinds])
         self.assertEqual(len(messages), len(kinds))
-        logo_bytes = (Path(listener.__file__).parent / "static_icons" / "icon-192.png").read_bytes()
         for kind, message in zip(kinds, messages):
             with self.subTest(kind=kind):
-                self.assertEqual(message.get_content_type(), "multipart/related")
-                parts = list(message.walk())
-                images = [p for p in parts if p.get_content_type() == "image/png"]
-                self.assertEqual(len(images), 1)
-                self.assertEqual(images[0]["Content-ID"], "<clarix-watchdog-logo>")
-                self.assertTrue(images[0]["Content-Disposition"].startswith("inline"))
-                self.assertEqual(images[0].get_payload(decode=True), logo_bytes)
-                html = next(p for p in parts if p.get_content_type() == "text/html").get_payload(decode=True).decode("utf-8")
-                self.assertIn("cid:clarix-watchdog-logo", html)
-                self.assertIn("Clarix Watchdog", html)
+                parts, html = self.assert_no_picture(message)
+                self.assertIn("Clarix Watchdog", html)                                      # the header keeps the name in words
                 plain = next(p for p in parts if p.get_content_type() == "text/plain").get_payload(decode=True).decode("utf-8")
                 self.assertIn("A summary sentence.", plain)
                 self.assertIn("MAIN - USA", message["Subject"])
 
+    def test_plain_notices_carry_no_icon_either(self):
+        messages = self.sent_messages([lambda: listener.send_plain_mail("Matrix route changed", "Output 3 now takes input 5.", "ops@example.test")])
+        self.assertEqual(len(messages), 1)
+        _parts, html = self.assert_no_picture(messages[0])
+        self.assertIn("Output 3 now takes input 5.", html)
+
+    pass  # a test that needs an unpublished document was removed
 class SiteBPauseContractTests(unittest.TestCase):
     """SITE_B: pressing pause must reach the dashboard through the SAME event contract SITE-A uses.
     Found 2026-10-11: SITE-B's detector saw each pause but posted it as a `suppressed` info event, which
@@ -1246,6 +1268,56 @@ class EndToEndAlarmFlowTests(unittest.TestCase):
 
         endpoints, emails = self.beat(frozen)  # a later freeze alarms again
         self.assertEqual([e["endpoint_id"] for e in emails if e["endpoint_id"].startswith("MAIN")], ["MAIN-USA"])
+
+    def recovered_events(self):
+        with listener.db() as conn:
+            rows = conn.execute("SELECT timestamp_utc, source_id, event_type, severity, detail FROM events WHERE event_type = 'endpoint_recovered' ORDER BY id").fetchall()
+        return [{**dict(r), "detail": listener.json.loads(r["detail"])} for r in rows]
+
+    def test_the_moment_an_alarm_stops_is_recorded_once_with_the_endpoint_and_the_cause_it_had(self):
+        # His request (2026-11-16): "when the alarm stopped, from when it started". One info event when a critical alarm ends, so the weekly report can give every alarm its real length.
+        healthy = edge_payload(edge_instance("usa"), edge_instance("caribbean"))
+        frozen = edge_payload(edge_instance("usa", age=64, cpu=0.0), edge_instance("caribbean"))
+        self.beat(healthy)
+        self.beat(frozen)
+        self.assertEqual(self.recovered_events(), [])                                   # still critical: nothing has stopped
+        self.beat(frozen)
+        self.assertEqual(self.recovered_events(), [])
+        self.beat(edge_payload(edge_instance("usa", age=0, steady=12, uptime=25), edge_instance("caribbean")))      # restarted but held critical: the alarm has NOT stopped
+        self.assertEqual(self.recovered_events(), [])
+        self.beat(edge_payload(edge_instance("usa", steady=45, uptime=120), edge_instance("caribbean")))             # the hold clears: it stopped
+        events = self.recovered_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["source_id"], events[0]["severity"], events[0]["detail"]["endpoint"]), ("MAIN", "info", "MAIN - USA"))
+        self.assertTrue(events[0]["detail"]["root_cause"])
+        self.beat(edge_payload(edge_instance("usa", steady=45, uptime=130), edge_instance("caribbean")))             # still healthy: not recorded again
+        self.assertEqual(len(self.recovered_events()), 1)
+
+    def test_a_second_alarm_and_its_stop_are_recorded_separately(self):
+        healthy = edge_payload(edge_instance("usa", steady=45, uptime=120), edge_instance("caribbean"))
+        frozen = edge_payload(edge_instance("usa", age=64, cpu=0.0), edge_instance("caribbean"))
+        self.beat(healthy)
+        for _ in range(2):
+            self.beat(frozen)
+            self.beat(edge_payload(edge_instance("usa", age=0, steady=12, uptime=25), edge_instance("caribbean")))
+            self.beat(healthy)
+        self.assertEqual(len(self.recovered_events()), 2)
+
+    def test_an_endpoint_that_was_never_critical_records_no_stop(self):
+        self.beat(edge_payload(edge_instance("usa"), edge_instance("caribbean")))
+        self.beat(edge_payload(edge_instance("usa"), edge_instance("caribbean")))
+        self.assertEqual(self.recovered_events(), [])
+
+    def test_the_stop_event_never_drives_a_status_and_sends_no_mail(self):
+        self.assertIn("endpoint_recovered", listener.INTERNAL_STATUS_EVENT_TYPES)
+        healthy = edge_payload(edge_instance("usa", steady=45, uptime=120), edge_instance("caribbean"))
+        self.beat(healthy)
+        self.beat(edge_payload(edge_instance("usa", age=64, cpu=0.0), edge_instance("caribbean")))
+        _, mails = self.beat(healthy)
+        self.assertEqual([e for e in mails if e["endpoint_id"].startswith("MAIN")], [])               # a recovery is never an alert
+        with listener.db() as conn:
+            recent = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 5").fetchall()]
+        self.assertIsNone(listener._event_status(next(e for e in recent if e["event_type"] == "endpoint_recovered"), datetime.now(timezone.utc)))
 
     def test_manual_reset_unholds(self):
         self.beat(edge_payload(edge_instance("usa", age=70), edge_instance("caribbean")))
@@ -1602,7 +1674,7 @@ class OfflineAssetTests(unittest.TestCase):
     def test_an_installed_phone_gets_the_new_worker_and_drops_the_old_caches(self):
         # A phone keeps what the worker cached until the worker itself changes, so the cache name and the registration version move with it.
         sw = listener.SERVICE_WORKER_JS
-        self.assertIn("var CACHE = 'watchdog-shell-v3';", sw)
+        self.assertIn("var CACHE = 'watchdog-shell-v4';", sw)
         self.assertNotIn("watchdog-offline-v", sw)
         self.assertIn('register("/sw.js?v=20261013-shell")', listener.render_dashboard_html(TEST_TOKEN))
         self.assertIn("caches.delete(name)", sw)    # the old cache is removed when the new worker takes over
@@ -1664,20 +1736,32 @@ class OfflineAssetTests(unittest.TestCase):
         self.assertIn("PROBE_TIMEOUT_MS = 4000", page)      # a hung network cannot keep the message on "checking"
         self.assertIn("SERVER_TIMEOUT_MS = 8000", page)
 
-    def test_the_message_tells_a_dead_internet_from_a_dead_server(self):
+    def test_the_message_tells_a_dead_internet_from_a_connection_that_did_not_get_through(self):
         page = listener.OFFLINE_HTML
-        # the three outcomes are worded separately, and "your internet works" is only said once the internet check has passed
+        # the three outcomes are worded separately; "online" is only said once the internet check has passed
         self.assertIn("This device is offline", page)
         self.assertIn("No internet connection", page)
-        self.assertIn("Cannot reach the Watchdog server", page)
-        self.assertIn("Your internet works, but the Watchdog server did not answer.", page)
+        self.assertIn("Cannot reach the Watchdog", page)
+        self.assertIn("This device is online, but it did not get a reply from the Watchdog.", page)
         self.assertNotIn("Your connection is up", page)      # the old claim, made from navigator.onLine alone
         internet_branch = page.split("} else if (internet === true) {")[1].split("} else {")[0]
-        self.assertIn("Your internet works", internet_branch)
+        self.assertIn("This device is online", internet_branch)
         no_internet_branch = page.split("} else if (internet === false) {")[1].split("} else if (internet === true)")[0]
         self.assertIn("No internet connection", no_internet_branch)
         self.assertIn('setNode("server", "unknown", "Unknown");', no_internet_branch)   # with no internet the server's state is NOT known, and it says so
         self.assertIn("navigator.onLine !== false", page)
+
+    def test_two_public_sites_answering_never_makes_the_page_say_the_server_is_down(self):
+        # His report 2026-12-10 (two screenshots): "this message is wrong, it is the device that does not have internet service, the Watchdog server is always up". A limited
+        # connection can let the two public check addresses through and still never reach the Watchdog, so the page may say what it saw and must not blame the server. The servers
+        # were healthy every time this was measured (the unpublished design notes, 2026-10-13).
+        offline = listener.OFFLINE_HTML
+        branch = offline.split("} else if (internet === true) {")[1].split("} else {")[0]
+        self.assertIn('setNode("server", "unknown", "Not reached");', branch)        # not "fail": nothing was seen that says the server is down
+        for blame in ("Not answering", "did not answer", "Your internet works", 'setNode("server", "fail"'):
+            with self.subTest(where="offline page", blame=blame):
+                self.assertNotIn(blame, branch)
+        self.assertIn("nothing here shows that the Watchdog itself is down", branch)
 
     def test_manifest_offers_a_maskable_icon_for_the_install_splash(self):
         manifest = listener.json.loads(listener.MANIFEST_JSON)
@@ -1747,9 +1831,18 @@ class DashboardRedesignTests(unittest.TestCase):
         self.assertIn('"Live feed lost"', page)
         self.assertIn("Treat it as unverified.", page)
         self.assertIn("body.is-blind .endpoint-tile", page)
-        for message in ("This device is offline.", "This device has no internet connection.", "This device's internet works, but Core is not answering."):
+        for message in ("This device is offline.", "This device has no internet connection.", "This device is online, but it did not get a reply from Core."):
             with self.subTest(message=message):
                 self.assertIn(message, page)
+
+    def test_two_public_sites_answering_never_makes_the_banner_say_core_is_down(self):
+        # The same report as the offline page's guard (2026-12-10): the banner may say what the device saw, and must not blame Core from two public sites answering.
+        reason = self.page().split("function blindReason()")[1].split("function renderBanner")[0]
+        true_line = [line for line in reason.splitlines() if "uiState.internet === true" in line][0]
+        for blame in ("Core is not answering", "internet works"):
+            with self.subTest(blame=blame):
+                self.assertNotIn(blame, true_line)
+        self.assertIn("nothing here shows that Core is down", true_line)
 
     def test_the_only_outside_addresses_are_the_two_connectivity_checks_and_the_brand_link(self):
         import re
@@ -2528,6 +2621,56 @@ class TwoClocksTests(unittest.TestCase):
         # The banner no longer carries an "Updated ... (Core)" line (removed at the owner's request, 2026-10-15): the header's Core clock says it.
         self.assertNotIn('"Updated "', page)
 
+    @staticmethod
+    def _function_source(page: str, name: str) -> str:
+        """One function's source cut out of the page by matching braces, so the test runs the page's own code, not a copy of it."""
+        start = page.index("function " + name + "(")
+        depth, index = 0, page.index("{", start)
+        while True:
+            depth += 1 if page[index] == "{" else (-1 if page[index] == "}" else 0)
+            if depth == 0:
+                return page[start:index + 1]
+            index += 1
+
+    def test_last_heard_is_measured_on_cores_clock_so_a_device_an_hour_fast_still_says_seconds(self):
+        # His choice, 2026-12-08: a device an hour fast showed "Last heard 60m ago" for a playout Core had heard seconds before.
+        import json
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        self.assertTrue(node, "Node is not installed")
+        page = listener.render_dashboard_html(TEST_TOKEN)
+        code = "\n".join(self._function_source(page, name) for name in ("parseIso", "ageNowMs", "ageText"))
+        core_ms = "Date.parse('2026-12-08T14:58:30Z')"                       # Core's time when the newest frame arrived
+        device_ms = "Date.parse('2026-12-08T15:58:30Z')"                       # this device's clock at that moment: one hour fast
+        program = "\n".join([
+            "var deviceNow = " + device_ms + "; Date.now = function () { return deviceNow; };",
+            "var uiState = { serverClock: null };",
+            code,
+            "var out = [];",
+            "out.push(ageText('2026-12-08T14:58:21Z'));",                         # no frame yet: the device clock is all there is
+            "uiState.serverClock = { ms: " + core_ms + ", at: deviceNow, tz: 'America/New_York' };",
+            "out.push(ageText('2026-12-08T14:58:21Z'));",                         # heard 9 s before the frame
+            "deviceNow += 20000;",                                                 # 20 s later on the device's own timer
+            "out.push(ageText('2026-12-08T14:58:21Z'));",
+            "deviceNow += 600000;",                                                # the feed then silent for 10 more minutes: the age keeps growing
+            "out.push(ageText('2026-12-08T14:58:21Z'));",
+            "console.log(JSON.stringify(out));",
+        ])
+        done = subprocess.run([node, "-e", program], capture_output=True, text=True, timeout=30, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        before_frame, at_frame, later, silent = json.loads(done.stdout)
+        self.assertEqual(before_frame, "60m ago")             # the old behaviour, shown here as the control: the wrong device clock leaks in
+        self.assertEqual(at_frame, "9s ago")
+        self.assertEqual(later, "29s ago")
+        self.assertEqual(silent, "10m ago")                    # 629 s, rounded to whole minutes as the page does
+
+    def test_the_site_c_charts_cut_their_window_on_cores_clock_too(self):
+        page = listener.render_dashboard_html(TEST_TOKEN)
+        self.assertIn("var end = ageNowMs(), span = 24 * 3600 * 1000;", page)
+        self.assertIn("var now = ageNowMs();", page)
+        self.assertNotIn("Math.round((Date.now() - t) / 1000)", page)          # ageText no longer reads the device clock directly
+
 
 class StaleWarningTests(unittest.TestCase):
     """SITE-B sat on 'warning - Transition Stuck Suspected' for about 10 hours: its detector posted that one warning event at 00:44 UTC,
@@ -2705,7 +2848,7 @@ class HostileHeartbeatTests(unittest.TestCase):
 
     def test_every_handler_that_takes_a_body_reads_it_through_the_bounded_reader(self):
         source = Path(listener.__file__).read_text(encoding="utf-8")
-        self.assertEqual(source.count("await _json_body(request)"), 11)     # /heartbeat, /event, /alerts/reset, the three control doors (POST /control, POST /control/session, POST /control/panel/act), the three staff doors (POST /staff/act, POST /control/panel/staff, POST /control/staff/rows), and the two matrix doors (POST /control/matrix/switch on Core, POST /control/panel/matrix on the standby)
+        self.assertEqual(source.count("await _json_body(request)"), 15)     # the two maintenance doors (POST /control/panel/maintenance from the super user's page, POST /control/maintenance from the other node), and /heartbeat, /event, /alerts/reset, the three control doors (POST /control, POST /control/session, POST /control/panel/act), the three staff doors (POST /staff/act, POST /control/panel/staff, POST /control/staff/rows), the two matrix doors (POST /control/matrix/switch on Core, POST /control/panel/matrix on the standby), and the two encoder doors (POST /control/encoders/restart on Core, POST /control/panel/encoders on the standby)
         self.assertNotIn("await request.json()", source)
 
     def test_the_heartbeat_counter_cannot_grow_without_limit(self):
@@ -3862,7 +4005,7 @@ class RouteKindTests(unittest.TestCase):
         self.assertEqual(self.kind("172.32.0.1:8420"), "public-ip")          # just above 172.16.0.0/12
 
     def test_a_public_address_is_the_open_internet(self):
-        for host in ("107.173.135.41:8420", "8.8.8.8", "[2606:4700:4700::1111]:8420"):
+        for host in ("9.9.9.9:8420", "8.8.8.8", "[2606:4700:4700::1111]:8420"):
             with self.subTest(host=host):
                 self.assertEqual(self.kind(host), "public-ip")
 
@@ -3992,6 +4135,7 @@ class RouteWiringTests(unittest.TestCase):
         self.assertIn('"exposed_senders": ROUTES.exposed(now_dt)', source)
         self.assertEqual(len(re.findall(r"^    _note_route\(request, source_id\)$", source, re.M)), 2)       # /heartbeat and /event
 
+    pass  # a test that needs an unpublished document was removed
 SENDER_KEYS = {
     "MAIN": "main-key-0123456789abcdefghijkl",
     "BACKUP-SERVER": "backup-key-0123456789abcdefghij",
@@ -4012,6 +4156,7 @@ class SenderKeyConfigTests(unittest.TestCase):
         self.assertEqual(guard.sender_key_var("BACKUP-SERVER"), "WATCHDOG_SENDER_KEY_BACKUP_SERVER")
         self.assertEqual(guard.sender_key_var("BACKUP-SERVER", previous=True), "WATCHDOG_SENDER_KEY_BACKUP_SERVER_PREVIOUS")
 
+    pass  # a test that needs an unpublished document was removed
     def test_keys_are_read_for_the_known_sources_only(self):
         environ = {"WATCHDOG_SENDER_KEY_MAIN": SENDER_KEYS["MAIN"], "WATCHDOG_SENDER_KEY_SITE_A_PREVIOUS": SENDER_KEYS["SITE-A"],
                    "WATCHDOG_SENDER_KEY_STRANGER": "stranger-key-0123456789abcdefghi", "WATCHDOG_SENDER_KEY_SITE_B": ""}

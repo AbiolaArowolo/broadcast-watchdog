@@ -1,6 +1,15 @@
 # Continuous checks for the Clarix Broadcast Watchdog.
 #
-# What runs on every pull request and on every push to main (pushes to other branches are covered by the pull request). A run can also be started by hand from the Actions tab.
+# LEAN CI (2026-12-02). A private repository on the free plan gets 2000 Actions minutes a month. A full run of this file costs about 12 of them, and in November it ran 227 times
+# (every push to every branch and pull request), which used about 2550 minutes plus 90 of Dependabot's own, so from the 19th GitHub refused to start jobs. A full run now starts only
+# where nobody else is checking the change:
+#
+#   - a pull request OPENED BY DEPENDABOT (nobody tests those by hand; a pull request from anyone else is tested on the machine with `python ops/run_all_tests.py` before it is merged)
+#   - a push to main (the merged result, on a clean Linux machine)
+#   - the "Run workflow" button on the Actions tab, or `gh workflow run ci.yml --ref BRANCH` (check any branch on demand)
+#
+# A pull request from anyone else shows six skipped jobs, which cost nothing. A newer push cancels the run before it on the same branch or pull request. `[skip ci]` in the last commit
+# message of a push skips its run. `python ops/ci_budget.py` adds up the month's minutes and says OK, THROTTLE or STOP: run it before merging to main or starting a run by hand.
 #
 #   unit-tests        every unit and live-HTTP test that needs no special machine (a throwaway local listener, a fake iptables, bash)
 #   edge-senders      the PowerShell sender tests, on Windows (they need PowerShell 5)
@@ -18,6 +27,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -29,6 +39,7 @@ concurrency:
 
 jobs:
   unit-tests:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -64,6 +75,18 @@ jobs:
           python ops/test_staff_pages.py
           python ops/test_staff_door.py
           python ops/test_staff_critical.py
+          python ops/test_people_finished.py
+          python ops/test_incident_view.py
+          python ops/test_latency_card.py
+      - name: Admin role (sign in from any device, what an admin may and may not do, access ending at once)
+        if: ${{ !cancelled() }}
+        run: python ops/test_admin_wiring.py
+      - name: Control page polish (phone fit, one-line node card, passwords typed twice, set a password for anyone, the Support link)
+        if: ${{ !cancelled() }}
+        run: python ops/test_panel_polish.py
+      - name: Automatic log-out after three minutes (session length, renew, end, the page's warning and rules)
+        if: ${{ !cancelled() }}
+        run: python ops/test_idle_logout.py
       - name: Real HTTP against throwaway listeners
         if: ${{ !cancelled() }}
         run: |
@@ -78,17 +101,78 @@ jobs:
           python ops/test_matrix_panel.py
           python ops/test_matrix_tiles.py
           python ops/test_matrix_live.py
+      - name: Maintenance mode (the rules, the merge between the two nodes, super user only, no alarm or e-mail while on, the dashboard tile and the control card)
+        if: ${{ !cancelled() }}
+        run: |
+          python ops/test_maintenance.py
+          python ops/test_maintenance_page.py
+          python ops/test_maintenance_panel.py
+      - name: Encoder restart (the Digest login, the restart rules, who may press, the panel section, the tool that switches it on)
+        if: ${{ !cancelled() }}
+        run: |
+          python ops/test_encoder_logic.py
+          python ops/test_encoder_wiring.py
+          python ops/test_encoder_panel.py
+      - name: Encoders card on the dashboard (reading the encoders' status, the rules, the real request, the live frame, the card and its script, the standby's relay)
+        if: ${{ !cancelled() }}
+        run: |
+          python ops/test_encoder_feed_logic.py
+          python ops/test_encoder_feed_link.py
+          python ops/test_encoder_feed_wiring.py
+          python ops/test_encoder_dashboard.py
+          python ops/test_encoder_feed_relay.py
+          python ops/test_encoder_reports.py
+          python ops/test_encoder_reports_wiring.py
       - name: Site C feed monitor (the rules that judge the encoder's two streams)
         if: ${{ !cancelled() }}
         run: |
           python ops/test_site_c_feed_logic.py
           python ops/test_site_c_feed_wiring.py
           python ops/test_site_c_feed_panel.py
+      - name: Zixi Feed (the direct reading of the Zixi Broadcaster, the 45 and 60 second ladder, the alarm basis, the standby's relay, the wiring)
+        if: ${{ !cancelled() }}
+        run: |
+          python ops/test_zixi_feed.py
+          python ops/test_zixi_link.py
+          python ops/test_zixi_alarm.py
+          python ops/test_zixi_wiring.py
+          python ops/test_zixi_panel.py
+      - name: ZowieBox SDI row of the Encoders card (information only, so never an alarm - the read-only reader, the masked real replies, the row it draws, the standby's copy)
+        if: ${{ !cancelled() }}
+        run: |
+          python ops/test_zowie_feed.py
+          python ops/test_zowie_wiring.py
+          python ops/test_zowie_dashboard.py
+      - name: Now-playing bars (an estimate the other player contradicts is not drawn as fact, a length without a start is said as that)
+        if: ${{ !cancelled() }}
+        run: python ops/test_now_playing_individual.py
+      - name: Insta 5.2.0 heartbeats from MAIN through the listener's own code (the bar, the pause count, Player Down)
+        if: ${{ !cancelled() }}
+        run: python ops/test_insta52_listener.py
+      - name: Output settings check (the tile line, one event on start and one on fix, nothing in maintenance, never a status or an e-mail)
+        if: ${{ !cancelled() }}
+        run: python ops/test_output_check.py
+      - name: Live state re-read (one line per playout, unknown never shown as fine, no maintenance name copied)
+        if: ${{ !cancelled() }}
+        run: python ops/test_live_state.py
+      - name: Plain grammar (a count and its noun agree, on the server and in the page)
+        if: ${{ !cancelled() }}
+        run: python ops/test_words.py
+      - name: Liquid glass look (one shared layer, only the floating bars blur, a solid fallback, the layer never styles an alarm)
+        if: ${{ !cancelled() }}
+        run: python ops/test_glass.py
+      - name: Local test gate (the one-command runner used while CI is off)
+        if: ${{ !cancelled() }}
+        run: python ops/test_run_all_tests.py
+      - name: CI budget meter (the billing rules, the traffic light, an unreadable month is UNKNOWN and never zero)
+        if: ${{ !cancelled() }}
+        run: python ops/test_ci_budget.py
       - name: This workflow's own rules
         if: ${{ !cancelled() }}
         run: python ops/test_ci_workflow.py
 
   edge-senders:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -98,10 +182,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: PowerShell sender tests
+      - name: PowerShell sender tests (including the read-only player helper and the sender's use of its file)
         run: python ops/test_edge_senders.py
+      - name: Insta 5.2.0 standstill events from MAIN through the listener's own code (needs Windows PowerShell, so it runs here; the 45 s and 60 s ladder, the close, the right tile)
+        run: python ops/test_insta52_standstill_listener.py
+      - name: Encoder reader in the senders (the Digest login, the masking, never blocks a heartbeat)
+        run: python ops/test_encoder_reader.py
+      - name: Putting the encoder login on a studio PC (the file, its access, and that the login is never printed)
+        run: python ops/test_encoder_login_remote.py
 
   container:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -120,6 +211,7 @@ jobs:
         run: python ops/test_container_live.py
 
   dependency-audit:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -136,6 +228,7 @@ jobs:
         run: pip-audit -r core-listener/requirements.txt --no-deps --disable-pip
 
   static-analysis:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -151,6 +244,7 @@ jobs:
         run: bandit -r core-listener/app -ll
 
   secrets-scan:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

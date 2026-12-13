@@ -15,33 +15,11 @@ from __future__ import annotations
 import hashlib
 import json
 
-from app import matrix_pages
+from app import brand, encoder_dashboard, glass, matrix_pages, zixi_dashboard
 
 
-# The one Bulldog mark, in a 120x120 box. Straight segments and plain lines only, on purpose:
-# the page, the loading screen, the offline screen and ops/make_icons.py (which rasterises the
-# PWA icons from this very markup with Pillow) all share it, so they cannot drift apart.
-BULLDOG_VIEWBOX = 120
-BULLDOG_BODY = (
-    '<g class="bd-lines" stroke="#0ea5e9" stroke-width="5" fill="none" stroke-linejoin="round" stroke-linecap="round">'
-    '<path d="M25,40 L95,40 L105,65 L95,100 L75,110 L45,110 L25,100 L15,65 Z"/>'
-    '<path d="M25,40 L10,30 L15,60"/><path d="M95,40 L110,30 L105,60"/>'
-    '<path d="M35,65 L85,65 L75,90 L45,90 Z"/>'
-    '<path d="M52,73 L68,73 L60,82 Z" fill="#0ea5e9"/>'
-    '<path d="M40,98 L60,92 L80,98"/>'
-    '<line x1="60" y1="40" x2="60" y2="55" stroke-width="4"/>'
-    '<g class="cyber-eye">'
-    '<line x1="38" y1="62" x2="50" y2="66" stroke="#22c55e" stroke-width="6"/>'
-    '<line x1="82" y1="62" x2="70" y2="66" stroke="#22c55e" stroke-width="6"/>'
-    '</g></g>'
-)
-
-
-def _bulldog_svg(css_class: str) -> str:
-    return (
-        f'<svg class="{css_class}" xmlns="http://www.w3.org/2000/svg" '
-        f'viewBox="0 0 {BULLDOG_VIEWBOX} {BULLDOG_VIEWBOX}" aria-hidden="true" focusable="false">{BULLDOG_BODY}</svg>'
-    )
+# The one logo is the Watchdog dog (app/brand.py, his request of 2026-11-23: "the dog logo as the logo to use for the Watchdog"). The page header, the loading screen, the offline screen, the
+# unavailable layer and ops/make_icons.py (which draws the app icons from brand.DOG_ICON_SHAPES) all take it from there, so they cannot drift apart. Each copy on a page has its own short id.
 
 
 def _render_html(token: str, page_mode: str) -> str:
@@ -51,8 +29,9 @@ def _render_html(token: str, page_mode: str) -> str:
         .replace("__TOKEN_JSON__", json.dumps(token))
         .replace("__PAGE_MODE_JSON__", json.dumps(page_mode))
         .replace("__PAGE_VERSION_JSON__", json.dumps(PAGE_VERSION))
-        .replace("__BULLDOG_HEADER__", _bulldog_svg("logo-svg"))
-        .replace("__BULLDOG_LOADER__", _bulldog_svg("loader-dog"))
+        .replace("__BULLDOG_HEADER__", brand.dog_svg("logo-svg", "hdr"))
+        .replace("__BULLDOG_LOADER__", brand.dog_svg("loader-dog", "ldr"))
+        .replace("__DOG_STYLE__", brand.DOG_STYLE)
         .replace("__ICON_VERSION__", ICON_VERSION)
     )
 
@@ -74,7 +53,7 @@ def render_topology_html(token: str) -> str:
 # Change this whenever the icons change. A phone keeps its own copy of an installed app's icon and
 # launch splash and only refreshes it when the manifest changes; new icon URLs are what make
 # Chrome notice and update the installed app (the server ignores the query string).
-ICON_VERSION = "bulldog-20261011"
+ICON_VERSION = "dog-20261123"
 
 MANIFEST_JSON = json.dumps({
     "name": "Clarix Broadcast Watchdog",
@@ -101,7 +80,7 @@ MANIFEST_JSON = json.dumps({
 # fills in by itself when the connection returns. Only a first-ever visit with no saved shell can still land on the offline placeholder.
 # Only page navigations are intercepted; every other request goes straight to the network.
 SERVICE_WORKER_JS = """\
-var CACHE = 'watchdog-shell-v3';
+var CACHE = 'watchdog-shell-v4';
 var SHELL_PATHS = ['/', '/topology'];
 self.addEventListener('install', function (event) {
   event.waitUntil(
@@ -171,9 +150,13 @@ self.addEventListener('fetch', function (event) {
 # access key, and it keeps retrying by itself, returning to the real dashboard the moment the server
 # answers. It makes exactly two kinds of outside request: the retry of this site's own front page, and a
 # small connectivity check (two well-known public addresses, no cookies, no referrer, nothing sent) whose
-# only purpose is to tell "this device has no internet" from "the Watchdog server is not answering".
+# only purpose is to tell "this device has no internet" from "this device is online but did not get through".
 # Without that check a phone on Wi-Fi with no uplink reports that the server is down, which is wrong
-# and sends the operator looking at the wrong end.
+# and sends the operator looking at the wrong end. The same is true the other way round: two public sites
+# answering does NOT show that the Watchdog is down. A weak, limited or filtered connection (a plan that lets
+# only some sites through) answers those and still never reaches the Watchdog, and the servers were
+# healthy every time this was measured (the unpublished design notes, 2026-10-13). So the page says what it saw,
+# "online but did not get through", and never says the server is down.
 OFFLINE_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -206,9 +189,7 @@ main { width:min(440px, 100%); }
 .dog-wrap { position:relative; width:128px; height:128px; margin:0 auto 20px; display:grid; place-items:center; }
 .ring { position:absolute; inset:0; border-radius:50%; border:1px solid rgba(var(--orange-rgb),.5); }
 .ring.two { inset:-15px; border-color:rgba(var(--orange-rgb),.2); }
-.dog { width:88px; height:88px; filter:drop-shadow(0 0 12px rgba(var(--orange-rgb),.45)); }
-.dog .bd-lines { stroke:var(--orange); }
-.dog .bd-lines path[fill="#0ea5e9"] { fill:var(--orange); }
+.off-dog { width:88px; height:88px; }
 h1 { margin:0; font-size:25px; font-weight:650; letter-spacing:.01em; }
 .state { margin:16px 0 0; font-size:17px; font-weight:700; color:var(--orange); }
 .why { margin:9px auto 0; max-width:36ch; color:var(--ink-2); font-size:14px; line-height:1.55; }
@@ -238,21 +219,19 @@ button:focus-visible, a:focus-visible { outline:3px solid var(--ice); outline-of
 .brand-tag { color:var(--muted); font-size:12px; line-height:1.5; max-width:38ch; }
 .brand-link { color:var(--ice); font-size:12.5px; text-decoration:none; letter-spacing:.04em; padding:6px 4px; }
 .brand-link:hover { text-decoration:underline; }
-.cyber-eye { animation:bdScan 3s ease-in-out infinite, bdBlink 6s infinite; }
-@keyframes bdScan { 0%,100% { transform:translateX(-2px); } 50% { transform:translateX(2px); } }
-@keyframes bdBlink { 0%,96%,98%,100% { opacity:1; } 97%,99% { opacity:0; } }
 @media (prefers-reduced-motion:no-preference) {
   .ring { animation:ringPulse 2.6s ease-out infinite; }
   .ring.two { animation-delay:1.3s; }
   .bar span { animation:slide 1.6s ease-in-out infinite; }
-  .dog { animation:breathe 3.4s ease-in-out infinite; }
+  .off-dog { animation:breathe 3.4s ease-in-out infinite; }
   .node[data-state="unknown"] .dot { animation:edge 1.4s ease-in-out infinite; }
 }
-@media (prefers-reduced-motion:reduce) { .cyber-eye { animation:none; } }
 @keyframes ringPulse { 0% { transform:scale(.84); opacity:.9; } 100% { transform:scale(1.18); opacity:0; } }
 @keyframes slide { 0% { transform:translateX(-120%); } 100% { transform:translateX(320%); } }
 @keyframes breathe { 0%,100% { transform:scale(1); } 50% { transform:scale(1.04); } }
 @keyframes edge { 50% { opacity:.35; } }
+__DOG_STYLE__
+__GLASS_OFFLINE_STYLE__
 </style>
 </head>
 <body>
@@ -344,15 +323,15 @@ button:focus-visible, a:focus-visible { outline:3px solid var(--ice); outline-of
       stateEl.textContent = "No internet connection";
       whyEl.textContent = "This device has a network link, but the internet is not answering, for example Wi-Fi with no uplink. The Watchdog server cannot be checked until it is back. This page returns to the dashboard by itself.";
     } else if (internet === true) {
-      setNode("internet", "ok", "Reachable");
-      setNode("server", "fail", "Not answering");
-      stateEl.textContent = "Cannot reach the Watchdog server";
-      whyEl.textContent = "Your internet works, but the Watchdog server did not answer. It is retrying automatically.";
+      setNode("internet", "ok", "Some sites answer");
+      setNode("server", "unknown", "Not reached");
+      stateEl.textContent = "Cannot reach the Watchdog";
+      whyEl.textContent = "This device is online, but it did not get a reply from the Watchdog. A weak, limited or filtered connection can do this while other sites still load, and nothing here shows that the Watchdog itself is down. It is retrying automatically.";
     } else {
       setNode("internet", "unknown", "Checking");
       setNode("server", "unknown", "Checking");
       stateEl.textContent = "Checking the connection";
-      whyEl.textContent = "Working out whether the problem is this device's internet or the Watchdog server.";
+      whyEl.textContent = "Working out whether this device is online and whether it can reach the Watchdog.";
     }
     tryEl.textContent = "Reconnecting - attempt " + (attempts + 1) + " - waiting " + offlineFor();
   }
@@ -387,7 +366,7 @@ button:focus-visible, a:focus-visible { outline:3px solid var(--ice); outline-of
 </script>
 </body>
 </html>
-""".replace("__BULLDOG_OFFLINE__", _bulldog_svg("dog"))
+""".replace("__BULLDOG_OFFLINE__", brand.dog_svg("off-dog", "ofl")).replace("__DOG_STYLE__", brand.DOG_STYLE).replace("__GLASS_OFFLINE_STYLE__", glass.OFFLINE_STYLE)
 
 
 _TEMPLATE = r"""<!doctype html>
@@ -399,7 +378,7 @@ _TEMPLATE = r"""<!doctype html>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon-192.png?v=__ICON_VERSION__" type="image/png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__ICON_VERSION__">
-<meta name="theme-color" content="#050911">
+<meta name="theme-color" content="#05070c">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -429,8 +408,10 @@ _TEMPLATE = r"""<!doctype html>
   --orange-rgb:255,154,46;
   --red:#ff4d5e;
   --red-rgb:255,77,94;
-  --violet:#b79cff;      /* the Site C feed card only: no other part of the page uses it, so the card stands apart from the status colours */
-  --violet-rgb:183,156,255;
+  --maint-rgb:255,96,112;   /* a playout the super user put in maintenance: a soft, see-through water red (his choice, 2026-11-23). It is told apart from a real alarm by being glass (a tint, no solid red, no edge, no siren) and by the word Maintenance */
+  --feed:#b8450a;        /* the Site C feed card only: a deep burnt orange, the brand's own orange made darker so it is never mistaken for the bright amber of a status. Violet before 2026-11-16 (pastel, then electric): he found it out of place and asked for deep orange. */
+  --feed-rgb:184,69,10;
+  --feed-ink:#f5985c;    /* the card's text and chart lines on the dark surface: a light tint of the same orange (the deep one is too dark to read on it) */
   --radius:14px;
   --side:340px;   /* the right-hand column: the Core panel above and the incident feed below share it */
   --gap:16px;     /* the gap between cards: counters above and playout tiles below share it, so their columns line up */
@@ -487,13 +468,9 @@ button[aria-pressed="true"] { border-color:rgba(var(--orange-rgb),.55); color:va
   width:42px;
   height:42px;
   flex:none;
-  filter:drop-shadow(0 0 8px rgba(14,165,233,.55));
 }
 .brand-text { min-width:0; }
 .brand-sub { display:block; margin-top:5px; font-size:10px; font-weight:700; letter-spacing:.24em; text-transform:uppercase; color:var(--orange); }
-.cyber-eye { animation:bdScan 3s ease-in-out infinite, bdBlink 6s infinite; }
-@keyframes bdScan { 0%,100% { transform:translateX(-2px); } 50% { transform:translateX(2px); } }
-@keyframes bdBlink { 0%,96%,98%,100% { opacity:1; } 97%,99% { opacity:0; } }
 .preloader {
   position:fixed;
   inset:0;
@@ -510,7 +487,7 @@ button[aria-pressed="true"] { border-color:rgba(var(--orange-rgb),.55); color:va
 .loader-wrap { position:relative; width:150px; height:150px; margin:0 auto 18px; display:grid; place-items:center; }
 .loader-ring { position:absolute; inset:0; border-radius:50%; border:1px solid rgba(var(--blue-rgb),.5); }
 .loader-ring.two { inset:-16px; border-color:rgba(var(--blue-rgb),.22); }
-.loader-dog { width:104px; height:104px; filter:drop-shadow(0 0 12px rgba(14,165,233,.7)); }
+.loader-dog { width:104px; height:104px; }
 .loader-title { margin:0; font-size:27px; font-weight:650; letter-spacing:.01em; }
 .loader-brand { margin:8px 0 0; color:var(--orange); font-size:10.5px; font-weight:700; letter-spacing:.28em; text-transform:uppercase; }
 .loader-step { margin:14px 0 0; color:var(--text-2); font-size:14px; min-height:20px; }
@@ -560,24 +537,29 @@ h1 { margin:0; font-size:clamp(20px, 2.4vw, 26px); font-weight:650; line-height:
 .standby-up { background:rgba(var(--blue-rgb),.14); border:1px solid rgba(var(--blue-rgb),.45); color:var(--blue); }
 .standby-down { background:rgba(var(--red-rgb),.18); border:1px solid rgba(var(--red-rgb),.65); color:#ffd9dd; }
 /* site_c-feed */
-.vz { margin:0 0 var(--gap); border:1px solid rgba(var(--violet-rgb),.5); border-left:4px solid var(--violet); border-radius:var(--radius); background:linear-gradient(180deg, rgba(var(--violet-rgb),.12), rgba(var(--violet-rgb),.03) 160px), var(--surface); }
+.vz { margin:0 0 var(--gap); border:1px solid rgba(var(--feed-rgb),.75); border-radius:var(--radius); overflow:hidden; background:linear-gradient(180deg, rgba(var(--feed-rgb),.08), rgba(var(--feed-rgb),.02) 160px), var(--surface); }
 .vz[hidden] { display:none; }
-.vz-summary { display:flex; align-items:center; flex-wrap:wrap; gap:14px; min-height:44px; padding:10px 18px; cursor:pointer; list-style:none; }
+.vz-summary { position:relative; display:flex; align-items:center; gap:12px; min-height:52px; padding:12px 18px; cursor:pointer; list-style:none; background:linear-gradient(180deg, rgba(var(--feed-rgb),.42), rgba(var(--feed-rgb),.2)), var(--surface); color:var(--text); }
 .vz-summary::-webkit-details-marker { display:none; }
-.vz-summary::before { content:""; flex:none; width:10px; height:10px; border-radius:50%; background:var(--muted); }
-.vz-summary:focus-visible { outline:2px solid var(--violet); outline-offset:2px; }
-.vz-summary .eyebrow { color:var(--violet); font-weight:700; }
-.vz-headline { font-size:14px; font-weight:600; color:var(--text); overflow-wrap:anywhere; }
+.vz-summary::before { content:""; flex:none; width:12px; height:12px; border-radius:50%; background:var(--text); box-shadow:0 0 0 2px var(--feed); }
+.vz-summary::after { content:""; flex:none; margin-left:auto; width:9px; height:9px; border-right:2px solid var(--text); border-bottom:2px solid var(--text); transform:rotate(45deg); }
+.vz[open] > .vz-summary::after { transform:rotate(-135deg); }
+.vz-summary:focus-visible { outline:3px solid var(--text); outline-offset:-3px; }
+.vz-summary .eyebrow { flex:1 1 auto; min-width:0; padding-left:.14em; text-align:center; color:var(--text); font-weight:700; font-size:15px; letter-spacing:.14em; }
+.vz-headline { position:absolute; width:1px; height:1px; margin:-1px; padding:0; border:0; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
 .vz.vz-ok > .vz-summary::before { background:var(--green); }
 .vz.vz-warning > .vz-summary::before { background:var(--yellow); }
-.vz.vz-critical > .vz-summary::before { background:var(--red); }
-.vz.vz-critical { border-color:rgba(var(--red-rgb),.65); border-left-color:var(--red); }
-.vz-body { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:var(--gap); padding:4px 18px 18px; }
-.vz-tile { min-width:0; padding:14px 16px; border:1px solid rgba(var(--violet-rgb),.3); border-radius:var(--radius-sm); background:rgba(var(--violet-rgb),.07); }
+.vz.vz-critical { border-color:rgba(var(--red-rgb),.9); box-shadow:0 0 0 1px rgba(var(--red-rgb),.5), 0 0 28px rgba(var(--red-rgb),.4); }
+.vz.vz-critical > .vz-summary { background:var(--red); color:var(--bg); }
+.vz.vz-critical > .vz-summary .eyebrow { color:var(--bg); }
+.vz.vz-critical > .vz-summary::before { background:var(--bg); box-shadow:0 0 0 2px var(--red); }
+.vz.vz-critical > .vz-summary::after { border-color:var(--bg); }
+.vz-body { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:var(--gap); padding:6px 18px 18px; }
+.vz-tile { min-width:0; padding:14px 16px; border:1px solid rgba(var(--feed-rgb),.4); border-radius:var(--radius-sm); background:rgba(var(--feed-rgb),.07); }
 .vz-tile.vz-warning { border-color:rgba(var(--yellow-rgb),.55); }
 .vz-tile.vz-critical { border-color:rgba(var(--red-rgb),.65); }
 .vz-name { display:flex; justify-content:space-between; align-items:baseline; gap:10px; }
-.vz-name .eyebrow { color:var(--violet); font-weight:700; }
+.vz-name .eyebrow { color:var(--feed-ink); font-weight:700; }
 .vz-word { font-size:12px; font-weight:700; letter-spacing:.1em; color:var(--text-2); }
 .vz-tile.vz-ok .vz-word { color:var(--green); }
 .vz-tile.vz-warning .vz-word { color:var(--yellow); }
@@ -587,25 +569,27 @@ h1 { margin:0; font-size:clamp(20px, 2.4vw, 26px); font-weight:650; line-height:
 .vz-rate i { margin-left:6px; font-style:normal; font-size:14px; color:var(--muted); }
 .vz-age { margin-top:2px; color:var(--muted); font-size:12px; }
 .vz-note { margin-top:6px; color:var(--muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
-.vz-chart { display:block; width:100%; height:96px; margin-top:10px; border-radius:6px; background:rgba(var(--violet-rgb),.06); }
+.vz-chart { display:block; width:100%; height:96px; margin-top:10px; border-radius:6px; background:rgba(var(--feed-rgb),.07); }
 .vz-chart-note { margin-top:4px; color:var(--muted); font-size:11.5px; line-height:1.5; }
 .vz-spark { display:block; width:100%; height:48px; margin-top:8px; }
-.vz-line { fill:none; stroke:var(--violet); stroke-width:1.8; vector-effect:non-scaling-stroke; }
+.vz-line { fill:none; stroke:var(--feed-ink); stroke-width:1.8; vector-effect:non-scaling-stroke; }
 .vz-floor { fill:none; stroke:var(--red); stroke-width:1; stroke-dasharray:4 4; opacity:.6; vector-effect:non-scaling-stroke; }
-.vz-usual { fill:none; stroke:var(--violet); stroke-width:1; stroke-dasharray:2 5; opacity:.45; vector-effect:non-scaling-stroke; }
+.vz-usual { fill:none; stroke:var(--feed-ink); stroke-width:1; stroke-dasharray:2 5; opacity:.45; vector-effect:non-scaling-stroke; }
 .vz-facts { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; margin:10px 0 0; font-size:12px; line-height:1.5; }
 .vz-facts dt { color:var(--muted); }
 .vz-facts dd { margin:0; color:var(--text); text-align:right; overflow-wrap:anywhere; }
 .vz-day { margin-top:8px; }
 .vz-day > summary { display:flex; align-items:center; min-height:32px; cursor:pointer; color:var(--text-2); font-size:12px; }
-.vz-dot { fill:none; stroke:var(--violet); stroke-width:4; stroke-linecap:round; vector-effect:non-scaling-stroke; }
-.vz-tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:0 18px 4px; }
+.vz-dot { fill:none; stroke:var(--feed-ink); stroke-width:4; stroke-linecap:round; vector-effect:non-scaling-stroke; }
+.vz-tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:16px 18px 10px; }
 .vz-tools-label { color:var(--muted); font-size:12px; margin-right:4px; }
-.vz-win { min-height:44px; min-width:44px; padding:0 16px; border:1px solid rgba(var(--violet-rgb),.45); border-radius:999px; background:transparent; color:var(--text-2); font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
-.vz-win[aria-pressed="true"] { background:rgba(var(--violet-rgb),.22); border-color:var(--violet); color:var(--text); }
-.vz-win:focus-visible { outline:2px solid var(--violet); outline-offset:2px; }
+.vz-win { min-height:44px; min-width:44px; padding:0 16px; border:1px solid rgba(var(--feed-rgb),.7); border-radius:999px; background:transparent; color:var(--text-2); font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
+.vz-win[aria-pressed="true"] { background:rgba(var(--feed-rgb),.35); border-color:var(--feed-ink); color:var(--text); }
+.vz-win:focus-visible { outline:2px solid var(--feed-ink); outline-offset:2px; }
 /* end site_c-feed */
 __MATRIX_TILES_STYLE__
+__ENCODERS_STYLE__
+__ZIXI_STYLE__
 .incident-zone { float:right; color:var(--muted); font-weight:600; letter-spacing:.1em; }
 .live-indicator {
   display:flex;
@@ -724,6 +708,7 @@ __MATRIX_TILES_STYLE__
 .banner.status-attention { --tone:var(--orange-rgb); }
 .banner.status-critical { --tone:var(--red-rgb); border-color:rgba(var(--red-rgb),.55); }
 .banner.status-blind { --tone:150,160,176; }
+.banner.status-maintenance { --tone:var(--maint-rgb); }
 .banner-orb {
   width:48px;
   height:48px;
@@ -742,6 +727,14 @@ __MATRIX_TILES_STYLE__
 .banner.status-critical .banner-title { color:#ffd9dd; }
 .banner-sub { color:var(--text-2); font-size:13px; line-height:1.5; margin-top:5px; }
 .banner-time { color:var(--muted); font-size:12px; white-space:nowrap; text-align:right; }
+/* The output strip (his request, 2026-12-08: the output difference "is supposed to appear at the top of the screen as a banner so the person on duty can see"):
+   orange, under the status banner, one line per difference. It is not a status: no sound, no e-mail, and the banner and tiles keep their own colours.
+   When it shows, the overview grid gets a third row for it, so the counters keep the stretching row. */
+.output-strip { padding:12px 16px; border-radius:var(--radius-sm); border:1px solid rgba(var(--orange-rgb),.55); background:rgba(var(--orange-rgb),.14); color:#ffd9a8; line-height:1.4; }
+.output-strip[hidden] { display:none; }
+.output-strip-title { font-weight:700; font-size:15px; }
+.output-strip-line { font-size:14px; margin-top:3px; overflow-wrap:anywhere; }
+.overview-main.has-output { grid-template-rows:auto auto minmax(0, 1fr); }
 .counters { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); grid-auto-rows:1fr; gap:var(--gap); }
 .counter { display:flex; flex-direction:column; padding:16px 18px 15px; min-width:0; }
 .counter-value { display:flex; align-items:baseline; gap:7px; margin-top:auto; padding-top:11px; font-size:clamp(28px, 3.1vw, 38px); line-height:1; letter-spacing:-.02em; color:var(--text); }
@@ -750,6 +743,7 @@ __MATRIX_TILES_STYLE__
 .counter-note { margin-top:10px; color:var(--muted); font-size:12px; line-height:1.4; min-height:17px; overflow-wrap:anywhere; }
 .counter.tone-good .counter-value b { color:var(--green); }
 .counter.tone-watch .counter-value b { color:var(--orange); }
+.counter.tone-maint .counter-value b { color:rgb(var(--maint-rgb)); }
 .counter.tone-alarm .counter-value b { color:var(--red); text-shadow:0 0 24px rgba(var(--red-rgb),.5); }
 .vitals { padding:18px 20px 16px; display:grid; gap:15px; align-content:start; min-width:0; }
 .vitals-left, .vitals-right { display:grid; gap:15px; align-content:start; min-width:0; }
@@ -853,6 +847,10 @@ __MATRIX_TILES_STYLE__
 .badge-warn { --badge-tone:var(--yellow-rgb); }
 .badge-attention { --badge-tone:var(--orange-rgb); }
 .badge-critical { --badge-tone:var(--red-rgb); }
+.badge-maintenance { --badge-tone:var(--maint-rgb); letter-spacing:.06em; }   /* the longest badge word: tighter so it fits a narrow column */
+.tile-top { flex-wrap:wrap; row-gap:8px; }   /* the badge drops under the name only when it cannot fit beside it, so no badge word is ever clipped or overlapped in a narrow column */
+.tile-top > div:first-child { flex:1 1 5rem; }
+.tile-top > .badge { flex:none; }
 .screen {
   margin:0 14px;
   min-height:118px;
@@ -905,6 +903,11 @@ __MATRIX_TILES_STYLE__
 .now-age { margin-top:7px; font-size:11.5px; color:var(--muted); }
 .now-age.stale { color:var(--yellow); }
 .now-next { margin-top:6px; font-size:11.5px; color:var(--muted); overflow-wrap:anywhere; }
+/* The output settings check (the unpublished design notes): one line per difference, beside the status and never part of it, so it is plain text and not a badge. */
+.now-output { margin-top:6px; font-size:11.5px; line-height:1.4; white-space:pre-line; overflow-wrap:anywhere; }
+.now-output[hidden] { display:none; }
+.now-output.is-wrong { color:var(--orange); }
+.now-output.is-unknown { color:var(--muted); }
 .tile-telemetry {
   display:grid;
   gap:8px;
@@ -981,9 +984,15 @@ __MATRIX_TILES_STYLE__
 .incident-entry.status-warning { border-left-color:var(--yellow); }
 .incident-entry.status-attention { border-left-color:var(--orange); }
 .incident-entry.status-critical { border-left-color:var(--red); }
+.incident-entry.tone-output-wrong { border-left-color:var(--orange); }
+.incident-entry.tone-output-fixed { border-left-color:var(--green); }
 .incident-time { color:var(--muted); display:block; font-size:10.5px; font-weight:650; letter-spacing:.1em; margin-bottom:4px; text-transform:uppercase; }
 .incident-text { color:var(--text-2); font-size:12.5px; line-height:1.45; overflow-wrap:anywhere; }
 .endpoint-tile.status-warning { --tone:var(--yellow-rgb); }
+.endpoint-tile.status-maintenance { --tone:var(--maint-rgb); }
+/* A playout in maintenance turns to transparent liquid-water red (his request, 2026-11-23: "mark it transparent liquid water red"): the whole card is tinted, lit along its top edge and glows softly, on the monitor, the topology map, the phone layout and the banner. The words (the badge, "In maintenance") still say it; the colour only backs them up. */
+.endpoint-tile.status-maintenance, .holo-node.status-maintenance, .stack-node.status-maintenance, .banner.status-maintenance { border-color:rgba(var(--maint-rgb),.55); background:linear-gradient(158deg, rgba(var(--maint-rgb),.38) 0%, rgba(var(--maint-rgb),.14) 42%, rgba(var(--maint-rgb),.07) 100%), var(--glass-fill); box-shadow:0 2px 6px rgba(0,0,0,.3), 0 22px 54px rgba(var(--maint-rgb),.26), inset 0 1px 0 rgba(255,228,232,.42), inset 0 -1px 0 rgba(0,0,0,.28); }
+.endpoint-tile.status-maintenance .screen { background:linear-gradient(180deg, rgba(var(--maint-rgb),.26), rgba(0,0,0,.14)), var(--glass-well); border-color:rgba(var(--maint-rgb),.34); }
 .endpoint-tile.status-attention, .endpoint-tile.status-offline { --tone:var(--orange-rgb); }
 .endpoint-tile.status-critical { --tone:var(--red-rgb); border-color:rgba(var(--red-rgb),.65); box-shadow:0 0 0 1px rgba(var(--red-rgb),.16), 0 0 38px rgba(var(--red-rgb),.18), var(--shadow); }
 @media (prefers-reduced-motion:no-preference) {
@@ -992,7 +1001,7 @@ __MATRIX_TILES_STYLE__
 @keyframes criticalPulse { 0%,100% { box-shadow:0 0 0 1px rgba(var(--red-rgb),.18), 0 0 24px rgba(var(--red-rgb),.14), var(--shadow); } 50% { box-shadow:0 0 0 1px rgba(var(--red-rgb),.34), 0 0 44px rgba(var(--red-rgb),.3), var(--shadow); } }
 /* No live data (the stream is down or has stalled): everything that shows state is dimmed and the banner says so, so a
    frozen picture of a healthy past can never be mistaken for the present. */
-body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, body.is-blind .holo-stage, body.is-blind .topology-stack, body.is-blind .incident-feed {
+body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, body.is-blind .holo-stage, body.is-blind .topology-stack, body.is-blind .incident-feed, body.is-blind .output-strip {
   opacity:.5;
   filter:saturate(.35);
   transition:opacity .4s ease, filter .4s ease;
@@ -1035,6 +1044,7 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
 }
 .stack-node.status-healthy { --link:rgba(var(--green-rgb),.75); }
 .stack-node.status-warning { --link:rgba(var(--yellow-rgb),.85); }
+.stack-node.status-maintenance { --link:rgba(var(--maint-rgb),.8); }
 .stack-node.status-attention, .stack-node.status-offline { --link:rgba(var(--orange-rgb),.85); }
 .stack-node.status-critical { --link:rgba(var(--red-rgb),.95); }
 .stack-node::after { content:""; position:absolute; top:50%; height:2px; width:13px; margin-top:-1px; background:var(--link); }
@@ -1140,6 +1150,9 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
 .holo-link.status-attention .holo-base, .holo-link.status-offline .holo-base { stroke:rgba(var(--orange-rgb),.4); }
 .holo-link.status-attention .holo-flow, .holo-link.status-offline .holo-flow { stroke:rgba(var(--orange-rgb),.95); filter:drop-shadow(0 0 4px rgba(var(--orange-rgb),.9)); }
 .holo-link.status-attention .holo-port, .holo-link.status-offline .holo-port { stroke:rgba(var(--orange-rgb),.95); }
+.holo-link.status-maintenance .holo-base { stroke:rgba(var(--maint-rgb),.4); }
+.holo-link.status-maintenance .holo-flow { stroke:rgba(var(--maint-rgb),.5); filter:none; }
+.holo-link.status-maintenance .holo-port { stroke:rgba(var(--maint-rgb),.8); }
 .holo-link.status-critical .holo-base { stroke:rgba(var(--red-rgb),.5); }
 .holo-link.status-critical .holo-flow { stroke:rgba(var(--red-rgb),1); stroke-width:3; filter:drop-shadow(0 0 7px rgba(var(--red-rgb),1)); }
 .holo-link.status-critical .holo-port { stroke:rgba(var(--red-rgb),1); }
@@ -1166,6 +1179,7 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
 .holo-node::after, .holo-core-card::after { bottom:-2px; right:-2px; border-width:0 2px 2px 0; }
 .holo-node.status-healthy { --accent:var(--green-rgb); }
 .holo-node.status-warning { --accent:var(--yellow-rgb); }
+.holo-node.status-maintenance { --accent:var(--maint-rgb); }
 .holo-node.status-attention, .holo-node.status-offline { --accent:var(--orange-rgb); }
 .holo-node.status-critical { --accent:var(--red-rgb); }
 .holo-node button {
@@ -1201,6 +1215,7 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
 .stack-node { --accent:var(--blue-rgb); }
 .stack-node.status-healthy { --accent:var(--green-rgb); }
 .stack-node.status-warning { --accent:var(--yellow-rgb); }
+.stack-node.status-maintenance { --accent:var(--maint-rgb); }
 .stack-node.status-attention, .stack-node.status-offline { --accent:var(--orange-rgb); }
 .stack-node.status-critical { --accent:var(--red-rgb); }
 .holo-air.stack-air { margin-top:9px; padding-top:0; border-top:0; font-size:9.5px; letter-spacing:.14em; }
@@ -1301,6 +1316,8 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
   .topology-stack { display:block; }
   .topology-detail { margin-top:12px; }
 }
+__DOG_STYLE__
+__GLASS_STYLE__
 </style>
 </head>
 <body>
@@ -1366,6 +1383,7 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
         </div>
         <div class="banner-time">SSE</div>
       </div>
+      <div id="output-strip" class="output-strip" role="status" aria-live="polite" hidden></div>
       <section id="counters" class="counters" aria-label="Counters">
         <div class="counter" id="counter-healthy"><span class="eyebrow">Playouts healthy</span><div class="counter-value"><b>0</b><i>/ 6</i></div><div class="counter-note">Waiting for data</div></div>
         <div class="counter" id="counter-since"><span class="eyebrow">Since last critical alarm</span><div class="counter-value"><b>-</b></div><div class="counter-note">Waiting for data</div></div>
@@ -1403,10 +1421,11 @@ body.is-blind .endpoint-tile, body.is-blind .counter, body.is-blind .vitals, bod
     </aside>
   </section>
 __MATRIX_TILES_HTML__
+__ENCODERS_HTML__
   <details id="vz-panel" class="vz vz-nodata" hidden>
-    <summary class="vz-summary"><span class="eyebrow">Site C ZIXI Feed</span><span id="vz-headline" class="vz-headline" role="status">Not reporting yet</span></summary>
-    <div id="vz-tools" class="vz-tools"></div>
-    <div id="vz-body" class="vz-body"></div>
+    <summary class="vz-summary"><span class="eyebrow">Zixi Feed</span><span id="vz-headline" class="vz-headline" role="status">Not reporting yet</span></summary>
+    <div id="zx-body" class="zx-body"></div>
+__ZIXI_HTML__
   </details>
 
   <main id="dashboard-view">
@@ -1462,8 +1481,8 @@ __MATRIX_TILES_HTML__
   var RECONNECT_SPACING_MS = 20000;   // ... but never more often than this, so a slow link (a ship's) is given time to finish connecting
   var ACCESS_POLL_MS = 5000;          // while the unavailable screen is up: how often to ask whether access is on again
   var GAUGE_CIRCUMFERENCE = 289.03;   // 2 x pi x 46, the radius of the CPU ring
-  // The same two connectivity checks as the offline screen: used ONLY to word the "live feed lost" message (this device's
-  // internet, or Core?). The answer is never read, nothing is sent with the request.
+  // The same two connectivity checks as the offline screen: used ONLY to word the "live feed lost" message (is this device
+  // online at all?). The answer is never read, nothing is sent with the request. Two public sites answering never proves Core is down.
   var PROBES = ["https://www.gstatic.com/generate_204", "https://www.cloudflare.com/cdn-cgi/trace"];
   var PROBE_TIMEOUT_MS = 4000;
   var REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -1475,6 +1494,8 @@ __MATRIX_TILES_HTML__
   var topologyRoot = document.getElementById("topology-root");
   var topologyDetail = document.getElementById("topology-detail");
   var banner = document.getElementById("banner");
+  var outputStrip = document.getElementById("output-strip");
+  var overviewMain = document.querySelector(".overview-main");
   var message = document.getElementById("message");
   var liveDot = document.getElementById("live-dot");
   var liveText = document.getElementById("live-text");
@@ -1576,10 +1597,19 @@ __MATRIX_TILES_HTML__
     return Date.parse(String(value || "").replace(/(\.\d{3})\d+/, "$1"));
   }
 
+  // Ages ("Last heard 12s ago") are measured on Core's clock: the server time of the newest frame plus this device's own timer since
+  // that frame. A device clock set wrong cancels out (his choice, 2026-12-08, after a device an hour fast showed "Last heard 60m ago" for a
+  // playout heard seconds before). Unlike the clock chip it keeps counting while the feed is lost, so an age grows instead of looking fresh.
+  // Before the first frame there is no server time yet, so the device clock is the only one there is.
+  function ageNowMs() {
+    var clock = uiState.serverClock;
+    return clock ? clock.ms + (Date.now() - clock.at) : Date.now();
+  }
+
   function ageText(value) {
     var t = parseIso(value);
     if (isNaN(t)) { return "never"; }
-    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    var s = Math.max(0, Math.round((ageNowMs() - t) / 1000));
     if (s < 90) { return s + "s ago"; }
     if (s < 7200) { return Math.round(s / 60) + "m ago"; }
     return Math.round(s / 3600) + "h ago";
@@ -1825,6 +1855,7 @@ __MATRIX_TILES_HTML__
     if (status.level === "warning") { return "status-warning"; }
     if (status.level === "attention") { return "status-attention"; }
     if (status.level === "offline") { return "status-offline"; }
+    if (status.level === "maintenance") { return "status-maintenance"; }
     return "status-healthy";
   }
 
@@ -1833,6 +1864,7 @@ __MATRIX_TILES_HTML__
     if (status.level === "warning") { return "Warn"; }
     if (status.level === "attention") { return "Attention"; }
     if (status.level === "offline") { return "Offline"; }
+    if (status.level === "maintenance") { return "Maintenance"; }
     return "Healthy";
   }
 
@@ -1940,6 +1972,7 @@ __MATRIX_TILES_HTML__
     if (level === "critical") { return "badge-critical"; }
     if (level === "warning") { return "badge-warn"; }
     if (level === "attention" || level === "offline") { return "badge-attention"; }
+    if (level === "maintenance") { return "badge-maintenance"; }
     return "";
   }
 
@@ -1975,6 +2008,7 @@ __MATRIX_TILES_HTML__
       latest: null,
       status: status,
       statusClass: statusClass(status),
+      output: (raw.output_check && typeof raw.output_check === "object") ? raw.output_check : null,
       nowPlaying: {
         title: nowPlaying.title || "Not reported by sender",
         detail: nowPlaying.detail || "",
@@ -2201,7 +2235,9 @@ __MATRIX_TILES_HTML__
     var sub = el("div", "", "now-sub");
     var age = el("div", "", "now-age");
     var next = el("div", "", "now-next");
-    [label, title, progress, sub, age, next].forEach(function (node) { screen.appendChild(node); });
+    var output = el("div", "", "now-output");
+    output.hidden = true;
+    [label, title, progress, sub, age, next, output].forEach(function (node) { screen.appendChild(node); });
     face.appendChild(screen);
 
     var tele = el("div", undefined, "tile-telemetry");
@@ -2229,7 +2265,7 @@ __MATRIX_TILES_HTML__
 
     var part = {
       id: endpointId, forceOpen: !!forceOpen, article: article, face: face, name: name, meta: meta, badge: badge, screen: screen,
-      labelText: labelText, title: title, progress: progress, barFill: barFill, time: time, sub: sub, age: age, next: next,
+      labelText: labelText, title: title, progress: progress, barFill: barFill, time: time, sub: sub, age: age, next: next, output: output,
       rows: rows, footStatus: footStatus, footAction: footAction, details: details, detailsParts: null, state: null
     };
     if (!forceOpen) {
@@ -2240,6 +2276,14 @@ __MATRIX_TILES_HTML__
       });
     }
     return part;
+  }
+
+  // The output settings line under the clip (the unpublished design notes): orange, one line per difference, when Core judged the settings wrong; grey when they could not
+  // be read (unknown is never shown as wrong); absent when they are as agreed or the sender does not report them.
+  function outputLine(check) {
+    var lines = check && typeof check === "object" && Array.isArray(check.lines) ? check.lines.filter(function (line) { return typeof line === "string" && line; }) : [];
+    if (!lines.length || (check.state !== "wrong" && check.state !== "unreadable")) { return { text: "", cls: "now-output", hidden: true }; }
+    return { text: lines.join("\n"), cls: "now-output " + (check.state === "wrong" ? "is-wrong" : "is-unknown"), hidden: false };
   }
 
   function updateTile(part, state) {
@@ -2263,6 +2307,10 @@ __MATRIX_TILES_HTML__
     part.sub.hidden = detailText === "";
     part.next.textContent = state.nowPlaying.next ? "Next: " + state.nowPlaying.next : "";
     part.next.hidden = !state.nowPlaying.next;
+    var outputShown = outputLine(state.output);
+    part.output.textContent = outputShown.text;
+    part.output.className = outputShown.cls;
+    part.output.hidden = outputShown.hidden;
     part.rows["Last heard"].textContent = byLabel["Last heard"] || "never";
     part.rows.Motion.textContent = byLabel.Motion || "not reported";
     part.rows.Engine.textContent = byLabel.Engine || "not reported";
@@ -2306,6 +2354,7 @@ __MATRIX_TILES_HTML__
   // What a player says about itself, decided in ONE place so the dashboard tile, the topology map card and the phone layout can never disagree:
   // a critical player is Off air, a name that has not been refreshed lately is Last reported, anything else is On air.
   function airStatus(state, timing) {
+    if (state.status.level === "maintenance") { return { text: "In maintenance", mode: "stale" }; }   // not watched on purpose: neither On air nor Off air is claimed
     if (state.status.level === "critical") { return { text: "Off air", mode: "off" }; }
     if (timing.stale) { return { text: "Last reported", mode: "stale" }; }
     return { text: "On air", mode: "live" };
@@ -2321,7 +2370,9 @@ __MATRIX_TILES_HTML__
     var width = 0;
     var haveTiming = !nowPlaying.missing && timing.elapsed !== null && timing.duration !== null;
     var estimated = false;
-    if (state.status.level === "critical") {
+    if (state.status.level === "maintenance") {
+      mode = "stale"; text = "In maintenance";
+    } else if (state.status.level === "critical") {
       mode = "off"; text = "Off air";
     } else if (uiState.blind) {
       mode = "stale"; text = "Live feed lost";
@@ -2338,6 +2389,8 @@ __MATRIX_TILES_HTML__
       if (nowPlaying.estimated) { text = "~" + text + " est."; estimated = true; }
     } else if (nowPlaying.timing_suspect) {
       text = "Start time looks wrong";   // the sender's start cannot be true (hours early or in the future): not drawn, and said so
+    } else if (!nowPlaying.missing && timing.duration !== null) {
+      text = "Length " + positionText(timing.duration) + ", start not reported";   // the player says how long the clip is but not when it began (a detector restarted mid-clip): the length is shown, no position is invented
     }
     parts.wrap.className = parts.base + " is-" + mode + (estimated ? " is-estimated" : "");
     parts.time.title = estimated ? "Estimated from Insta's block schedule for this channel: it can differ from the player by a few minutes" : "";
@@ -2401,16 +2454,30 @@ __MATRIX_TILES_HTML__
     return "attention";
   }
 
+  // The output settings check's two events (the unpublished design notes) have their own colours in this list: orange when a difference starts, green when it is fixed.
+  // They are listed for the record only; neither one is a playout status.
+  function incidentWanted(event) {
+    return eventIsFailureLike(event) || String(event.event_type || "") === "output_setting_fixed";
+  }
+
+  function incidentClass(event) {
+    var type = String(event.event_type || "");
+    if (type === "output_setting_wrong") { return "tone-output-wrong"; }
+    if (type === "output_setting_fixed") { return "tone-output-fixed"; }
+    return statusClass({ level:incidentLevel(event) });
+  }
+
   function renderIncidentFeed(states, data) {
     if (!incidentList) { return; }
     incidentList.textContent = "";
-    // The Site C ZIXI Feed's critical streams are listed from the live state, first; its old event rows are left out so one alarm is not listed twice.
+    // The Zixi Feed's critical streams are listed from the live state, first; its old event rows are left out so one alarm is not listed twice.
     var vzIncidents = vzAlarmLines(data.site_c_feed).map(function (line) { return { level: "critical", time: line.since, text: line.text }; });
-    var incidents = (data.recent_events || []).filter(function (event) { return event.source_id !== "SITE-C" && eventIsFailureLike(event); }).slice(0, 10).map(function (event) {
-      return { level:incidentLevel(event), time:event.timestamp_utc, text:incidentTextFromEvent(event) };
+    var listed = (data.recent_events || []).filter(function (event) { return event.source_id !== "SITE-C" && incidentWanted(event); }).slice(0, 10);
+    var incidents = listed.map(function (event) {
+      return { level:incidentLevel(event), cls:incidentClass(event), time:event.timestamp_utc, text:incidentTextFromEvent(event) };
     });
-    if (!incidents.length) {
-      states.filter(function (state) { return state.status.level !== "healthy"; }).forEach(function (state) {
+    if (!listed.some(eventIsFailureLike)) {      // a green "fixed" row on its own must not hide a playout that is not healthy
+      states.filter(function (state) { return state.status.level !== "healthy" && state.status.level !== "maintenance"; }).forEach(function (state) {   // a playout in maintenance is not an incident
         incidents.push({
           level:state.status.level,
           time:state.source && state.source.last_seen_utc,
@@ -2424,7 +2491,7 @@ __MATRIX_TILES_HTML__
       return;
     }
     incidents.forEach(function (incident) {
-      var item = el("div", undefined, "incident-entry " + statusClass({ level:incident.level }));
+      var item = el("div", undefined, "incident-entry " + (incident.cls || statusClass({ level:incident.level })));
       item.appendChild(el("span", incident.time ? coreTimestamp(incident.time) : "live state", "incident-time"));
       item.appendChild(el("div", incident.text, "incident-text"));
       incidentList.appendChild(item);
@@ -2810,16 +2877,17 @@ __MATRIX_TILES_HTML__
   function blindReason() {
     if (navigator.onLine === false) { return "This device is offline."; }
     if (uiState.internet === false) { return "This device has no internet connection."; }
-    if (uiState.internet === true) { return "This device's internet works, but Core is not answering."; }
+    if (uiState.internet === true) { return "This device is online, but it did not get a reply from Core. A weak or limited connection can do this, and nothing here shows that Core is down."; }
     return "Checking whether the problem is this device's internet or Core.";
   }
 
   function renderBanner(states) {
     var critical = states.filter(function (state) { return state.status.level === "critical"; });
-    var vzLines = vzAlarmLines(uiState.lastData ? uiState.lastData.site_c_feed : null);     // a critical Site C ZIXI Feed stream turns the banner red too
+    var vzLines = vzAlarmLines(uiState.lastData ? uiState.lastData.site_c_feed : null);     // a critical Zixi Feed stream turns the banner red too
     var attention = states.filter(function (state) {
       return state.status.level === "warning" || state.status.level === "attention" || state.status.level === "offline";
     });
+    var inMaintenance = states.filter(function (state) { return state.status.level === "maintenance"; });
     banner.textContent = "";
     var orb = el("div", undefined, "banner-orb");
     orb.setAttribute("aria-hidden", "true");
@@ -2838,6 +2906,12 @@ __MATRIX_TILES_HTML__
       banner.className = attention.some(function (state) { return state.status.level === "attention" || state.status.level === "offline"; }) ? "banner status-attention" : "banner status-warning";
       copy.appendChild(el("div", attention.length + " endpoint" + (attention.length === 1 ? "" : "s") + " need review", "banner-title"));
       copy.appendChild(el("div", attention.map(function (state) { return state.endpoint.label + ": " + state.status.label; }).join(" / "), "banner-sub"));
+    } else if (inMaintenance.length) {
+      // Nothing is wrong: the super user switched these off the watch on purpose. Said plainly, with the count and its noun in agreement, and the rest named healthy.
+      var others = states.length - inMaintenance.length;
+      banner.className = "banner status-maintenance";
+      copy.appendChild(el("div", inMaintenance.length === 1 ? "1 playout is in maintenance" : inMaintenance.length + " playouts are in maintenance", "banner-title"));
+      copy.appendChild(el("div", "Alarms are off for " + inMaintenance.map(function (state) { return state.endpoint.label; }).join(", ") + "." + (others === 0 ? "" : (others === 1 ? " The other playout is healthy." : " The other " + others + " playouts are healthy.")), "banner-sub"));
     } else {
       banner.className = "banner status-healthy";
       copy.appendChild(el("div", "All six playout endpoints are healthy", "banner-title"));
@@ -2845,6 +2919,36 @@ __MATRIX_TILES_HTML__
     banner.appendChild(orb);
     banner.appendChild(copy);
     if (time) { banner.appendChild(time); }
+  }
+
+  // ---- Output strip (the unpublished design notes, his request of 2026-12-08) ------------------------------------
+  // One line per output settings difference, named by playout, for the strip under the status banner. Only real differences
+  // (state "wrong"): a grey "not readable" stays on its tile, because unknown is never shown as wrong. A playout in maintenance
+  // is left out (the super user took it off the watch on purpose). A red playout is NOT left out: an alarm must never hide it.
+  function outputStripLines(states) {
+    var lines = [];
+    (states || []).forEach(function (state) {
+      var check = state && state.output;
+      if (!check || check.state !== "wrong" || !Array.isArray(check.lines)) { return; }
+      if (state.status && state.status.level === "maintenance") { return; }
+      check.lines.forEach(function (line) {
+        // The tile line already starts with "Output: "; up here the playout's name takes its place.
+        if (typeof line === "string" && line) { lines.push(state.endpoint.label + ": " + line.replace(/^Output:\s*/, "")); }
+      });
+    });
+    return lines;
+  }
+
+  // Draws the strip on every snapshot: hidden when nothing differs, otherwise a count in plain words and the lines. It never
+  // sounds, never mails and never touches a status; it only makes room for itself in the overview grid (the has-output class).
+  function renderOutputStrip(states) {
+    var lines = outputStripLines(states);
+    outputStrip.textContent = "";
+    outputStrip.hidden = lines.length === 0;
+    overviewMain.classList.toggle("has-output", lines.length > 0);
+    if (!lines.length) { return; }
+    outputStrip.appendChild(el("div", uiPlural(lines.length, "output setting") + (lines.length === 1 ? " is wrong" : " are wrong"), "output-strip-title"));
+    lines.forEach(function (line) { outputStrip.appendChild(el("div", line, "output-strip-line")); });
   }
 
   // ---- Counters ---------------------------------------------------------------------------------------------------
@@ -2896,8 +3000,11 @@ __MATRIX_TILES_HTML__
     var healthy = states.filter(function (state) { return state.status.level === "healthy"; }).length;
     var critical = states.filter(function (state) { return state.status.level === "critical"; }).length;
     var watch = states.filter(function (state) { return state.status.level === "warning" || state.status.level === "attention" || state.status.level === "offline"; }).length;
+    var maint = states.filter(function (state) { return state.status.level === "maintenance"; }).length;
     var watchNote = watch ? watch + " on watch" : "Nothing needs review";
-    setCounter("counter-healthy", healthy, critical ? critical + " critical" : (watch ? watchNote : "All clear"), critical ? "alarm" : (watch ? "watch" : "good"));
+    var maintNote = maint + " in maintenance";
+    var healthyNote = critical ? critical + " critical" : (watch ? watchNote + (maint ? ", " + maintNote : "") : (maint ? maintNote : "All clear"));
+    setCounter("counter-healthy", healthy, healthyNote, critical ? "alarm" : (watch ? "watch" : (maint ? "maint" : "good")));
     counter("counter-healthy").unit.textContent = "/ " + states.length;
     if (!counters) { return; }
     setCounter("counter-red24", counters.red_alarms_24h, "Emails are sent on critical only", counters.red_alarms_24h ? "watch" : "good");
@@ -3052,6 +3159,7 @@ __MATRIX_TILES_HTML__
     refreshMirrors();
     tickSince();
     vzTickAges();
+    vzTickCharts();
     keepAlive();
   }
 
@@ -3077,9 +3185,11 @@ __MATRIX_TILES_HTML__
   // last report counting on every second, draws the last ten minutes, and lists the packet details. The streams' own names and addresses arrive as data from the listener.
   var vzLevelSeen = "";
   var vzDayOpen = {};
-  // The live chart's window: 2, 5 or 10 minutes (the owner, 2026-11-08: a shorter window shows the movement better). Remembered on this device; anything else stored is ignored.
-  var vzWindowChoices = [120, 300, 600];
-  var vzWindowSeconds = 300;
+  // The live chart's window: LIVE (the last 60 seconds, redrawn every second, the first thing a viewer sees: his request of 2026-11-16) or 2, 5 or 10 minutes (2026-11-08: a shorter window
+  // shows the movement better). Remembered on this device; anything else stored is ignored.
+  var vzWindowChoices = [60, 120, 300, 600];
+  var vzWindowSeconds = 60;
+  var vzLastBlock = null;
   try { var vzSavedWindow = Number(window.localStorage.getItem("watchdog-vz-window")); if (vzWindowChoices.indexOf(vzSavedWindow) !== -1) { vzWindowSeconds = vzSavedWindow; } } catch (e) {}
 
   function vzEl(tag, cls, text) {
@@ -3088,6 +3198,16 @@ __MATRIX_TILES_HTML__
     if (text !== undefined && text !== null) { node.textContent = text; }
     return node;
   }
+
+  // A count and its noun that agree: uiPlural(1, "push") is "1 push", uiPlural(8, "push") is "8 pushes". The same rule as app/words.py (ops/test_words.py runs both and compares them).
+  function uiNoun(n, one, many) {
+    if (n === 1) { return one; }
+    if (many) { return many; }
+    if (/(s|x|z|ch|sh)$/.test(one)) { return one + "es"; }
+    if (/[^aeiou]y$/.test(one)) { return one.slice(0, -1) + "ies"; }
+    return one + "s";
+  }
+  function uiPlural(n, one, many) { return n + " " + uiNoun(n, one, many); }
 
   function vzRank(level) { return level === "critical" ? 3 : (level === "warning" ? 2 : (level === "ok" ? 1 : 0)); }
 
@@ -3120,11 +3240,11 @@ __MATRIX_TILES_HTML__
     }).join("   |   ");
   }
 
-  // The critical streams as plain lines for the banner and the incident feed, main first: short = "Site C ZIXI Feed: Main stream :5005 LOST", text = short plus the cause.
+  // The critical streams as plain lines for the banner and the incident feed, main first: short = "Zixi Feed: Main stream :5005 LOST", text = short plus the cause.
   function vzAlarmLines(block) {
     if (!block || !Array.isArray(block.streams)) { return []; }
     return vzOrder(block.streams).filter(function (s) { return !!s && s.level === "critical"; }).map(function (s) {
-      var short = "Site C ZIXI Feed: " + [vzLabel(s), vzWhere(s)].filter(Boolean).join(" ") + " " + s.word;
+      var short = "Zixi Feed: " + [vzLabel(s), vzWhere(s)].filter(Boolean).join(" ") + " " + s.word;
       return { short: short, text: short + (s.cause ? " - " + s.cause : ""), since: (s.alarm && s.alarm.since) ? s.alarm.since : null };
     });
   }
@@ -3133,10 +3253,26 @@ __MATRIX_TILES_HTML__
   function vzBannerTitle(playouts, streams) {
     var endpoints = playouts + " endpoint" + (playouts === 1 ? "" : "s");
     if (!streams) { return endpoints + " in critical alarm"; }
-    return (playouts ? endpoints + " and the " : "") + "Site C ZIXI Feed in critical alarm";
+    return (playouts ? endpoints + " and the " : "") + "Zixi Feed in critical alarm";
   }
 
   function vzWindowLabel(seconds) { return seconds < 120 ? seconds + " s" : Math.round(seconds / 60) + " min"; }
+
+  // The button's own words: the 60 second view is called Live, the others by their length.
+  function vzButtonLabel(seconds) { return seconds <= 60 ? "Live" : vzWindowLabel(seconds); }
+
+  // What the chart's readings add up to, for the live line under it: the newest reading, the lowest, the average and the highest, each to two decimals. Null when there are none.
+  function vzStats(points) {
+    var count = 0, sum = 0, low = null, high = null, newest = null, newestMs = -1;
+    (points || []).forEach(function (p) {
+      if (!p || typeof p.mbit !== "number" || !isFinite(p.mbit)) { return; }
+      count += 1; sum += p.mbit;
+      if (low === null || p.mbit < low) { low = p.mbit; }
+      if (high === null || p.mbit > high) { high = p.mbit; }
+      if (p.ms >= newestMs) { newestMs = p.ms; newest = p.mbit; }
+    });
+    return count ? { count: count, newest: newest, low: low, high: high, average: sum / count, newestMs: newestMs } : null;
+  }
 
   // The readings inside the chosen window, oldest first. A reading without a time or a number is left out.
   function vzWindow(live, nowMs, spanSeconds) {
@@ -3234,6 +3370,18 @@ __MATRIX_TILES_HTML__
     return "last report " + (s < 120 ? s + " s" : Math.floor(s / 60) + " min " + (s % 60) + " s") + " ago";
   }
 
+  // LIVE only: the chart's x axis is the age of each reading, so redrawing it every second slides the line to the left between the PCs' reports. Only the chart is replaced, never the card.
+  function vzTickCharts() {
+    if (vzWindowSeconds > 60 || !vzLastBlock || !Array.isArray(vzLastBlock.streams)) { return; }
+    var holders = document.querySelectorAll(".vz-live");
+    for (var i = 0; i < holders.length; i += 1) {
+      var which = holders[i].getAttribute("data-stream");
+      var stream = null;
+      vzLastBlock.streams.forEach(function (s) { if (s && String(s.stream) === which) { stream = s; } });
+      if (stream && holders[i].parentNode) { holders[i].parentNode.replaceChild(vzLive(stream, vzLastBlock), holders[i]); }
+    }
+  }
+
   function vzTickAges() {
     var nodes = document.querySelectorAll(".vz-age");
     var now = Date.now();
@@ -3258,7 +3406,7 @@ __MATRIX_TILES_HTML__
     });
     var top = 8;
     points.forEach(function (p) { if (p.v * 1.15 > top) { top = p.v * 1.15; } });
-    var end = Date.now(), span = 24 * 3600 * 1000;
+    var end = ageNowMs(), span = 24 * 3600 * 1000;      // the points carry Core's times, so the window ends at Core's now
     function px(t) { return Math.max(0, Math.min(240, (t - (end - span)) / span * 240)); }
     function py(v) { return 46 - Math.min(v, top) / top * 44; }
     var floorLine = document.createElementNS(ns, "path");
@@ -3281,10 +3429,9 @@ __MATRIX_TILES_HTML__
   function vzLive(s, block) {
     var ns = "http://www.w3.org/2000/svg";
     var width = 240, height = 96;
-    var step = Number(block.live_step_seconds) || 10;
     var expected = Number(block.expected_mbit) || 0;
     var floor = Number(block.floor_mbit) || 0;
-    var now = Date.now();
+    var now = ageNowMs();                                  // the readings carry Core's times: a window cut on a wrong device clock would come out empty
     var chart = vzChartPoints(s, now, vzWindowSeconds);
     var points = chart.points;
     var range = vzRange(points, expected, floor);
@@ -3298,14 +3445,10 @@ __MATRIX_TILES_HTML__
     svg.setAttribute("viewBox", "0 0 " + width + " " + height);
     svg.setAttribute("preserveAspectRatio", "none");
     svg.setAttribute("role", "img");
-    var lowest = null, highest = null;
-    points.forEach(function (p) {
-      if (lowest === null || p.mbit < lowest) { lowest = p.mbit; }
-      if (highest === null || p.mbit > highest) { highest = p.mbit; }
-    });
-    svg.setAttribute("aria-label", lowest === null
+    var stats = vzStats(points);
+    svg.setAttribute("aria-label", stats === null
       ? "No readings in the last " + vzWindowLabel(vzWindowSeconds) + " yet"
-      : "Rate over the last " + vzWindowLabel(vzWindowSeconds) + ": lowest " + lowest.toFixed(2) + ", highest " + highest.toFixed(2) + " Mbit/s.");
+      : "Rate over the last " + vzWindowLabel(vzWindowSeconds) + ": now " + stats.newest.toFixed(2) + ", lowest " + stats.low.toFixed(2) + ", average " + stats.average.toFixed(2) + ", highest " + stats.high.toFixed(2) + " Mbit/s.");
     function yOf(v) { return height - 2 - (Math.min(Math.max(v, range.low), range.high) - range.low) / ((range.high - range.low) || 1) * (height - 4); }
     function flat(cls, v) {
       var path = document.createElementNS(ns, "path");
@@ -3331,12 +3474,10 @@ __MATRIX_TILES_HTML__
       dots.setAttribute("d", dotted.map(function (p) { return "M" + p.x.toFixed(1) + " " + p.y.toFixed(1) + " L" + p.x.toFixed(1) + " " + p.y.toFixed(1); }).join(" "));
       svg.appendChild(dots);
     }
+    wrap.setAttribute("data-stream", String(s.stream));
     wrap.appendChild(svg);
-    wrap.appendChild(vzEl("div", "vz-chart-note", places.length
-      ? "Last " + vzWindowLabel(vzWindowSeconds) + ", " + (chart.fine ? "a reading every second" : "a dot every " + step + " s") + ". " + "Scale " + range.low.toFixed(2) + " to " + range.high.toFixed(2) + " Mbit/s (zoomed to the readings)."
-        + (showFloor ? " Dashed line: the " + floor + " Mbit/s alarm line." : " The " + floor + " Mbit/s alarm line is below this scale.")
-        + (showUsual ? " Faint line: the usual " + expected + " Mbit/s." : "")
-      : "Collecting readings. The line draws itself as they arrive."));
+    // No text under the chart (his request, 2026-11-16: the stats line and the scale caption were not wanted). A reader who cannot see the picture gets the numbers from its label above.
+    if (!places.length) { wrap.appendChild(vzEl("div", "vz-chart-note", "Collecting readings. The line draws itself as they arrive.")); }
     return wrap;
   }
 
@@ -3354,9 +3495,9 @@ __MATRIX_TILES_HTML__
       for (var i = 0; i < pressed.length; i += 1) { pressed[i].setAttribute("aria-pressed", String(vzWindowChoices[i] === vzWindowSeconds)); }
       return;
     }
-    tools.appendChild(vzEl("span", "vz-tools-label", "Chart window"));
+    tools.appendChild(vzEl("span", "vz-tools-label", "View"));
     vzWindowChoices.forEach(function (seconds) {
-      var button = vzEl("button", "vz-win", vzWindowLabel(seconds));
+      var button = vzEl("button", "vz-win", vzButtonLabel(seconds));
       button.type = "button";
       button.setAttribute("aria-pressed", String(seconds === vzWindowSeconds));
       button.addEventListener("click", function () { vzSetWindow(seconds); });
@@ -3375,18 +3516,21 @@ __MATRIX_TILES_HTML__
     var card = document.getElementById("vz-panel");
     if (!card) { return; }
     if (!block || !block.streams) { card.hidden = true; return; }       // an older listener sends no such block
+    vzLastBlock = block;
     card.hidden = false;
     vzBuildTools();
+    renderZixi(block);
     var body = document.getElementById("vz-body");
     while (body.firstChild) { body.removeChild(body.firstChild); }
     var level = "nodata";
     var receivedAt = Date.now();
     vzOrder(block.streams).forEach(function (s) {
       if (vzRank(s.level) > vzRank(level)) { level = s.level; }
-      var tile = vzEl("div", "vz-tile vz-" + (s.level === "no_data" ? "nodata" : s.level));
+      var pc = s.multicast || s;            // a tile shows what the studio PCs' own readings say; the card's level above is what decides the alarm (the Zixi's, while it can be read)
+      var tile = vzEl("div", "vz-tile vz-" + (pc.level === "no_data" ? "nodata" : pc.level));
       var name = vzEl("div", "vz-name");
       name.appendChild(vzEl("span", "eyebrow", vzLabel(s)));
-      name.appendChild(vzEl("span", "vz-word", s.word));
+      name.appendChild(vzEl("span", "vz-word", pc.word));
       tile.appendChild(name);
       if (s.address) { tile.appendChild(vzEl("div", "vz-addr", s.address)); }
       var big = vzEl("div", "vz-rate", Number(s.mbit_per_s).toFixed(1));
@@ -3399,7 +3543,7 @@ __MATRIX_TILES_HTML__
       age.setAttribute("data-base", freshest === null ? "" : String(freshest));
       age.setAttribute("data-at", String(receivedAt));
       tile.appendChild(age);
-      var note = s.cause ? s.cause : ((s.heard_by && s.heard_by.length) ? "" : "No PC is listening");
+      var note = pc.cause ? pc.cause : ((s.heard_by && s.heard_by.length) ? "" : "No PC is listening");
       if (s.alarm && s.alarm.clearing) { note = (note ? note + ". " : "") + "Heard again; clearing."; }
       if (note) { tile.appendChild(vzEl("div", "vz-note", note)); }
       tile.appendChild(vzLive(s, block));
@@ -3419,7 +3563,8 @@ __MATRIX_TILES_HTML__
       tile.appendChild(day);
       body.appendChild(tile);
     });
-    document.getElementById("vz-headline").textContent = vzHeadline(block);
+    var spoken = document.getElementById("vz-headline"), said = vzHeadline(block);
+    if (spoken.textContent !== said) { spoken.textContent = said; }
     card.className = "vz vz-" + level;
     if (level === "critical" && vzLevelSeen !== "critical") { card.open = true; }
     vzLevelSeen = level;
@@ -3429,9 +3574,11 @@ __MATRIX_TILES_HTML__
     uiState.lastData = data || { sources: [], recent_events: [] };
     renderStandbyStrip(uiState.lastData.standby);
     renderSiteC(uiState.lastData.site_c_feed);
+    renderEncoders(uiState.lastData.encoders);
     var states = allEndpointStates(uiState.lastData);
     uiState.states = states;
     renderBanner(states);
+    renderOutputStrip(states);   // the output differences, under the banner (his request of 2026-12-08)
     renderCounters(states, uiState.lastData.counters);
     renderVitals(uiState.lastData.system);
     if (pageMode === "topology") {
@@ -3943,6 +4090,8 @@ __MATRIX_TILES_HTML__
   window.addEventListener("resize", fitTopologyPlane);
 
 __MATRIX_TILES_SCRIPT__
+__ENCODERS_SCRIPT__
+__ZIXI_SCRIPT__
   function setPageMode() {
     var isTopology = pageMode === "topology";
     dashboardView.hidden = isTopology;
@@ -3974,7 +4123,10 @@ __MATRIX_TILES_SCRIPT__
 # covers the page and the service worker, and not the access key, so it is the same for every viewer.
 # The three matrix source tiles (the unpublished design notes section 10) are put in BEFORE the build id is taken, so a change to them reaches a page that has been open for days.
 _TEMPLATE = (_TEMPLATE.replace("__MATRIX_TILES_STYLE__", matrix_pages.TILES_STYLE).replace("__MATRIX_TILES_HTML__", matrix_pages.TILES_HTML)
-             .replace("__MATRIX_TILES_SCRIPT__", matrix_pages.TILES_SCRIPT))
+             .replace("__MATRIX_TILES_SCRIPT__", matrix_pages.TILES_SCRIPT)
+             # The Encoders card (the unpublished design notes): right below the matrix tiles, in the Site C card's own deep orange. Put in before the build id is taken, like the tiles.
+             .replace("__ENCODERS_STYLE__", encoder_dashboard.STYLE).replace("__ENCODERS_HTML__", encoder_dashboard.HTML).replace("__ENCODERS_SCRIPT__", encoder_dashboard.SCRIPT)
+             .replace("__GLASS_STYLE__", glass.STYLE).replace("__ZIXI_STYLE__", zixi_dashboard.STYLE).replace("__ZIXI_HTML__", zixi_dashboard.HTML).replace("__ZIXI_SCRIPT__", zixi_dashboard.SCRIPT))
 
 
 PAGE_VERSION = hashlib.sha256((_TEMPLATE + SERVICE_WORKER_JS).encode("utf-8")).hexdigest()[:12]

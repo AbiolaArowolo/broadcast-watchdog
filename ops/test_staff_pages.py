@@ -185,7 +185,7 @@ class PanelStaffSectionTests(unittest.TestCase):
 
     def test_the_staff_section_has_what_he_asked_for(self):
         for needle in ('id="staff"', 'id="slots"', 'id="roster"', 'id="failures"', 'id="people"', 'id="add-user"', 'id="add-display"', 'id="add-pass"', 'id="add-go"', 'id="reset-user"', 'id="reset-pass"',
-                       'id="reset-go"', 'id="staffmsg"', "Add a person", "Reset a password"):
+                       'id="reset-go"', 'id="staffmsg"', "Add a staff member", "Reset a password"):
             self.assertIn(needle, PANEL, needle)
 
     def test_it_reaches_only_the_panels_staff_door_with_the_six_actions_it_still_has(self):
@@ -198,7 +198,7 @@ class PanelStaffSectionTests(unittest.TestCase):
         # His request (2026-11-02). Delete is offered for EVERY person (a disabled one too: that is the one whose name was stuck), after a question that is not skippable.
         body = function_body(PANEL, "renderPeople")
         self.assertIn('{action: "delete_person", username: person.username}', body)
-        self.assertEqual(body.count("confirm("), 2)                                                  # one for Disable, one for Delete
+        self.assertEqual(body.count("confirm("), 3)                                                  # one for Make admin or staff (2026-11-16), one for Disable, one for Delete
         start = body.index('"delete_person"')
         question = body[body.rindex("confirm(", 0, start):start]
         for words in ("Delete ", "cannot be undone", "history stays", "name can be used again"):
@@ -224,7 +224,7 @@ class PanelStaffSectionTests(unittest.TestCase):
         self.assertIn('{action: "start_shift", username: person.username}', body)
         self.assertIn('"Start shift"', body)
         self.assertLess(body.index("!person.on_shift"), body.index('"start_shift"'))             # offered only to someone who is not already on shift
-        self.assertLess(body.index("if (person.active)"), body.index('"start_shift"'))          # and only to an active person
+        self.assertLess(body.index("if (person.active && !person.on_shift)"), body.index('"start_shift"'))          # and only to an active person (2026-11-23: one condition says both)
 
     def test_he_sees_who_is_on_each_open_failure_and_how_long_after_the_red_and_has_no_button_for_it(self):
         body = function_body(PANEL, "renderFailures")
@@ -267,7 +267,7 @@ class AddPersonFormTests(unittest.TestCase):
 
     def test_the_rules_are_hints_under_the_boxes(self):
         self.assertIn(".hint {", PANEL)
-        for needle in ('<div class="hint">3 to 24 lowercase letters, digits, dots, dashes</div>', '<div class="hint">At least 4 characters. A simple word or number is fine.</div>'):
+        for needle in ('<div class="hint">3 to 24 lowercase letters, digits, dots, dashes</div>', '<div class="hint">At least 4 characters. A simple word or number is fine. Someone who will be an admin needs at least 12 characters.</div>'):      # the admin sentence added 2026-11-17
             self.assertIn(needle, PANEL)
         self.assertLess(PANEL.index('id="add-user"'), PANEL.index("3 to 24 lowercase letters"))          # the hint comes after its box, not inside the label
 
@@ -319,7 +319,9 @@ class LoginPageTests(unittest.TestCase):
         self.assertIn("office PC", page)
         for bad in ("javascript:alert(1)", "http://staff.example.org/staff", 'https://x"><script>', "https://a b", "", None, 7):
             shown = control_access.login_page_password(staff_url=bad)
-            self.assertNotIn('<a href="', shown, repr(bad))
+            # The only link left is the "Back to the dashboard" one ("/", added 2026-11-17); nothing the caller gave as a staff address becomes a link.
+            self.assertEqual(re.findall(r'<a href="([^"]*)"', shown), ["/"], repr(bad))
+            self.assertNotIn("the staff address", shown, repr(bad))
             self.assertNotIn("office PC", shown, repr(bad))
         self.assertNotIn("__STAFF", control_access.login_page_password(staff_url=address))
         self.assertNotIn("__STAFF", LOGIN)

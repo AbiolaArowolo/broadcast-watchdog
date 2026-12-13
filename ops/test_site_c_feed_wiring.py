@@ -29,7 +29,7 @@ vf = importlib.import_module("app.site_c_feed")
 
 def named(mail_text):
     """True for a mail about one of the two Site C streams, whichever of the owner's names (main = 5005, backup = 5004) it carries."""
-    return "Site C ZIXI Feed main stream (UDP 5005)" in mail_text or "Site C ZIXI Feed backup stream (UDP 5004)" in mail_text
+    return "Zixi Feed main stream (UDP 5005)" in mail_text or "Zixi Feed backup stream (UDP 5004)" in mail_text
 
 
 def feed(mbit=5.2, idle=0.0, listening=True):
@@ -124,18 +124,18 @@ class AlarmTests(SiteCWiring):
         events = self.events("site_c_feed_critical")
         self.assertEqual((len(events), events[0]["source_id"], events[0]["severity"]), (1, "SITE-C", "critical"))
         mail = " ".join(self.mails())
-        self.assertIn("Site C ZIXI Feed backup stream (UDP 5004)", mail)
+        self.assertIn("Zixi Feed backup stream (UDP 5004)", mail)
         self.assertIn("Stream lost: no packets for 25 s", mail)
         self.assertTrue(any("/super" in url or "/shared" in url for url in self.pushes))
         failures = list(self.failures().values())
-        self.assertEqual([(f["studio"], f["cause"], f["display"]) for f in failures], [("SITE_C-5004", "Stream lost: no packets for 25 s", "Site C ZIXI Feed backup stream (UDP 5004)")])
+        self.assertEqual([(f["studio"], f["cause"], f["display"]) for f in failures], [("SITE_C-5004", "Stream lost: no packets for 25 s", "Zixi Feed backup stream (UDP 5004)")])
 
     def test_the_main_stream_alarm_is_named_main_in_the_mail_and_in_the_staff_failure(self):
         self.add("ada")
         self.start_shift()
         run(listener._site_c_alarm(action(stream="5005", cause="Under 1 Mbit/s for 2 min 5 s", kind="floor")))
-        self.assertIn("Site C ZIXI Feed main stream (UDP 5005)", " ".join(self.mails()))
-        self.assertEqual([(f["studio"], f["display"]) for f in self.failures().values()], [("SITE_C-5005", "Site C ZIXI Feed main stream (UDP 5005)")])
+        self.assertIn("Zixi Feed main stream (UDP 5005)", " ".join(self.mails()))
+        self.assertEqual([(f["studio"], f["display"]) for f in self.failures().values()], [("SITE_C-5005", "Zixi Feed main stream (UDP 5005)")])
 
     def test_the_streams_get_separate_staff_failures(self):
         self.add("ada")
@@ -162,7 +162,7 @@ class AlarmTests(SiteCWiring):
 
     def test_the_failure_values_are_accepted_by_the_staff_rules_themselves(self):
         staff = importlib.import_module("app.staff")
-        row = staff.failure_row(self.state(), "SITE_C-5004", "Under 1 Mbit/s for 2 min 5 s", "Site C ZIXI Feed backup stream (UDP 5004)", datetime.now(timezone.utc), "core", "ab12")
+        row = staff.failure_row(self.state(), "SITE_C-5004", "Under 1 Mbit/s for 2 min 5 s", "Zixi Feed backup stream (UDP 5004)", datetime.now(timezone.utc), "core", "ab12")
         self.assertEqual(row["kind"], "failure_opened")
 
     def test_the_failure_is_not_recorded_while_access_is_off_like_every_other_red_alarm(self):

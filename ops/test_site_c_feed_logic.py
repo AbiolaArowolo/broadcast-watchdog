@@ -362,8 +362,8 @@ class MainAndBackupTests(unittest.TestCase):
         self.assertEqual({e["stream"]: e["address"] for e in streams}, {"5005": "udp://@239.1.2.3:5005", "5004": "udp://@239.1.2.3:5004"})
 
     def test_the_alarm_titles_say_which_stream_and_which_port(self):
-        self.assertEqual(vf.stream_title("5005"), "Site C ZIXI Feed main stream (UDP 5005)")
-        self.assertEqual(vf.stream_title("5004"), "Site C ZIXI Feed backup stream (UDP 5004)")
+        self.assertEqual(vf.stream_title("5005"), "Zixi Feed main stream (UDP 5005)")
+        self.assertEqual(vf.stream_title("5004"), "Zixi Feed backup stream (UDP 5004)")
 
     def test_the_evaluation_order_and_the_judgement_do_not_change_with_the_display_order(self):
         conn = database()

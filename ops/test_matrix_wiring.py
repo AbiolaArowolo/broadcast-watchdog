@@ -132,11 +132,11 @@ class CoreEndpointTests(Base):
         reply = run(listener.matrix_switch(request({"preset": "main", "operator": "owner@mail.example", "via": "staff-door"}, key=KEY, door=MAIN_DOOR, same_site=False)))
         self.assertEqual(reply.status_code, 200)
         self.assertEqual((reply.content["ok"], reply.content["state"]), (True, "done"))
-        self.assertEqual(self.fake.sent, ["2v5."])
+        self.assertEqual(self.fake.sent, ["2v5,7,8.", "1v4."])
         self.assertEqual(reply.content["status"]["active"], "main")
         row = self.log_rows()[0]
         self.assertEqual((row["operator"], row["preset"], row["result"], row["via"]), ("owner@mail.example", "main", "done", "staff-door"))
-        self.assertEqual((row["detail"]["before"], row["detail"]["after"], row["detail"]["sent"]), (list(fx.LIVE_ROUTING), list(fx.MAIN_ROUTING), ["2v5."]))
+        self.assertEqual((row["detail"]["before"], row["detail"]["after"], row["detail"]["sent"]), (list(fx.LIVE_ROUTING), list(fx.MAIN_ROUTING), ["2v5,7,8.", "1v4."]))
         self.assertEqual(row["detail"]["from"], "peer:203.0.113.5")      # who really asked, as the server saw it: the operator and via fields are only claims by a key holder
         status = run(listener.matrix_status(request(key=KEY, door=MAIN_DOOR))).content
         self.assertEqual((status["last_success"]["operator"], status["last_success"]["preset"]), ("owner@mail.example", "main"))
@@ -174,7 +174,7 @@ class CoreEndpointTests(Base):
         self.assertEqual((self.fake.sent, self.log_rows()), ([], []))
         accepted = run(listener.matrix_switch(request({"preset": "brightsign", "confirm": True}, key=KEY, door=MAIN_DOOR, same_site=False)))
         self.assertEqual((accepted.status_code, accepted.content["state"]), (200, "done"))
-        self.assertEqual(self.fake.sent, ["1v1,2,3,4,5,6."])
+        self.assertEqual(self.fake.sent, ["1v1,2,3,4,5,6,7,8."])
         self.assertEqual(accepted.content["status"]["active"], "brightsign")
         self.assertEqual(run(listener.matrix_switch(request({"preset": "main"}, key=KEY, door=MAIN_DOOR, same_site=False))).status_code, 200)    # no confirmation needed
 
@@ -354,7 +354,7 @@ class CoreBrowserTests(Base):
     def test_a_press_switches_confirms_and_is_logged_with_the_super_users_name_and_the_site_as_the_way_in(self):
         reply = self.post({"preset": "main"}, cookie=self.super_cookie())
         self.assertEqual((reply.status_code, reply.content["ok"], reply.content["state"]), (200, True, "done"))
-        self.assertEqual(self.fake.sent, ["2v5."])
+        self.assertEqual(self.fake.sent, ["2v5,7,8.", "1v4."])
         self.assertEqual(reply.content["status"]["active"], "main")
         row = self.log_rows()[0]
         self.assertEqual((row["operator"], row["preset"], row["result"], row["via"]), (WHO, "main", "done", "core-site"))
@@ -379,7 +379,7 @@ class CoreBrowserTests(Base):
         self.assertEqual((self.fake.sent, self.log_rows()), ([], []))
         accepted = self.post({"preset": "brightsign", "confirm": True}, cookie=self.super_cookie())
         self.assertEqual((accepted.status_code, accepted.content["state"]), (200, "done"))
-        self.assertEqual(self.fake.sent, ["1v1,2,3,4,5,6."])
+        self.assertEqual(self.fake.sent, ["1v1,2,3,4,5,6,7,8."])
         self.assertEqual(self.post({"preset": "main"}, cookie=self.super_cookie()).status_code, 200)
 
     def test_a_press_while_another_runs_is_a_conflict_sends_nothing_and_is_not_logged(self):
@@ -412,7 +412,7 @@ class StandbyBrowserTests(Base):
 
     def setUp(self):
         super().setUp()
-        self.make_standby(lambda method, path, payload: (200, dict(self.CORE_STATUS)) if method == "GET" else (200, {"ok": True, "state": "done", "message": "MAIN PC is active."}))
+        self.make_standby(lambda method, path, payload: (200, dict(self.CORE_STATUS)) if method == "GET" else (200, {"ok": True, "state": "done", "message": "MAIN SERVER is active."}))
 
     def get(self, **kwargs):
         return run(listener.matrix_panel_status(request(**kwargs)))
@@ -727,7 +727,7 @@ class OfficePassOnCoreTests(OfficePassBase):
     def test_a_valid_pass_presses_and_is_logged_as_an_office_pc_by_pass(self):
         reply = self.post({"preset": "main"}, cookie=self.pass_cookie(), door=MAIN_DOOR)
         self.assertEqual((reply.status_code, reply.content["state"]), (200, "done"))
-        self.assertEqual(self.fake.sent, ["2v5."])
+        self.assertEqual(self.fake.sent, ["2v5,7,8.", "1v4."])
         row = self.log_rows()[0]
         self.assertEqual((row["operator"], row["via"], row["result"]), ("office PC", "office-pass", "done"))
 
