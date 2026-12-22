@@ -1509,6 +1509,141 @@ class IdleAlarmFlowTests(unittest.TestCase):
                 self.assertNotEqual(endpoint["root_cause"], "No Item Playing > 600s", endpoint_id)
 
 
+class SiteBStandstillEventTests(unittest.TestCase):
+    """A playout that has stopped holds its last frame, and its sender reports that as a `/event` whose name Core's judge knows: MAIN sends `playout_frozen` and
+    `playout_not_advancing`, SITE-B's detector sends `playout_paused`. These tests hold the listener to that on the real database path, including that a later, lesser
+    warning does not cover a red that is still being reported."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_path = listener.DB_PATH
+        listener.DB_PATH = Path(self.tmp.name) / "watchdog.db"
+        listener.init_db()
+        self.saved_maintenance = dict(listener.MAINTENANCE)
+        listener.MAINTENANCE.clear()
+        # The case that was missed: the player runs and still names the finished clip, so every heartbeat rule says healthy.
+        self.beat()
+
+    def tearDown(self):
+        listener.MAINTENANCE.clear()
+        listener.MAINTENANCE.update(self.saved_maintenance)
+        listener.DB_PATH = self.saved_path
+        self.tmp.cleanup()
+
+    def beat(self):
+        now = datetime.now(timezone.utc)
+        payload = {"hostname": "SITE-B", "current_item": "LAST SHOW.mp4", "player_running": True, "expected_interval_seconds": 30}
+        with listener.db() as conn:
+            conn.execute(
+                "INSERT INTO sources (source_id, last_seen_utc, last_payload_json, state, state_changed_utc, expected_interval_seconds)"
+                " VALUES ('SITE-B', ?, ?, 'healthy', ?, 30) ON CONFLICT(source_id) DO UPDATE SET last_seen_utc = excluded.last_seen_utc",
+                (now.isoformat(), listener.json.dumps(payload), now.isoformat()),
+            )
+
+    def report(self, event_type, detail, severity="warning"):
+        """One POST /event as the handler records it; returns SITE-B's tile and whether an alarm mail went out."""
+        now = datetime.now(timezone.utc)
+        text, error = listener._event_detail({"detail": detail})
+        self.assertIsNone(error)
+        with listener.db() as conn:
+            listener._insert_event_locked(conn, now.isoformat(), "SITE-B", event_type, text, severity)
+            _sources, _events, endpoints, emails = listener._evaluate_and_sync_locked(conn, now, now.isoformat())
+        tile = next(e for e in endpoints if e["endpoint_id"] == "SITE-B")
+        return tile, any(e["endpoint_id"] == "SITE-B" for e in emails)
+
+    def stopped(self, seconds, event_type="playout_not_advancing"):
+        return self.report(event_type, {"phase": "ongoing", "ongoing_s": seconds, "cause": "stopped"})
+
+    def test_it_is_silent_at_15_seconds_yellow_at_45_and_red_with_one_mail_at_60(self):
+        tile, mailed = self.stopped(15)
+        self.assertEqual((tile["status_level"], mailed), ("healthy", False))
+        tile, mailed = self.stopped(45)
+        self.assertEqual((tile["status_level"], mailed), ("warning", False))
+        tile, mailed = self.stopped(60)
+        self.assertEqual((tile["status_level"], tile["root_cause"], mailed), ("critical", "Playout Not Advancing > 60s", True))
+        tile, mailed = self.stopped(90)
+        self.assertEqual((tile["status_level"], mailed), ("critical", False))                  # a refresh is not a second alarm
+
+    def test_a_frozen_report_climbs_the_same_way(self):
+        tile, mailed = self.stopped(60, "playout_frozen")
+        self.assertEqual((tile["status_level"], tile["root_cause"], mailed), ("critical", "Playout Frozen > 60s", True))
+
+    def test_the_close_clears_the_tile(self):
+        self.stopped(60)
+        tile, _ = self.report("playout_not_advancing", {"phase": "end", "duration_s": 75}, "info")
+        self.assertEqual(tile["status_level"], "healthy")
+
+    def test_a_name_without_a_judge_word_never_goes_red(self):
+        tile, mailed = self.stopped(600, "playout_stopped")
+        self.assertEqual((tile["status_level"], mailed), ("warning", False))
+
+    def test_an_open_fault_nobody_refreshes_is_shown_as_unconfirmed(self):
+        event = {"event_type": "playout_not_advancing", "severity": "warning", "detail": listener.json.dumps({"phase": "ongoing", "ongoing_s": 90}),
+                 "timestamp_utc": datetime.now(timezone.utc).isoformat()}
+        later = datetime.now(timezone.utc) + timedelta(seconds=listener.ONGOING_FRESH_SECONDS + 5)
+        self.assertEqual(listener._event_status(event, later)["label"], "Unconfirmed")
+
+    def test_maintenance_still_silences_it(self):
+        listener.MAINTENANCE["SITE-B"] = {"on": True, "since": datetime.now(timezone.utc).isoformat()}
+        tile, mailed = self.stopped(120)
+        self.assertNotEqual(tile["status_level"], "critical")
+        self.assertFalse(mailed)
+
+    def test_a_suppressed_note_and_a_pause_close_do_not_hide_the_red(self):
+        self.stopped(60)
+        tile, _ = self.report("suppressed", "an alert was held back", "info")
+        self.assertEqual(tile["status_level"], "critical")
+        tile, _ = self.report("playout_paused", {"phase": "end", "duration_s": 5}, "info")
+        self.assertEqual(tile["status_level"], "critical")
+
+    def test_a_later_late_pending_warning_does_not_hide_the_red(self):
+        self.stopped(60)
+        tile, _ = self.report("late_pending", "the next item is 90 s late")
+        self.assertEqual(tile["status_level"], "critical")
+
+    def test_one_stop_is_mailed_once_even_with_a_warning_between_its_refreshes(self):
+        self.stopped(60)
+        self.report("late_pending", "the next item is 90 s late")
+        _, mailed = self.stopped(90)
+        self.assertFalse(mailed)
+
+    # ---- the limits of that rule: only a fault still being reported outranks a later warning ----
+    def chosen(self, *events):
+        """The status picked from stored events, newest first. Each is (event_type, detail, severity, seconds old)."""
+        now = datetime.now(timezone.utc)
+        rows = [{"event_type": kind, "detail": listener.json.dumps(detail), "severity": severity,
+                 "timestamp_utc": (now - timedelta(seconds=old)).isoformat()} for kind, detail, severity, old in events]
+        return listener._latest_endpoint_status_event(rows, now)[1]
+
+    def test_after_the_fault_is_closed_the_later_warning_shows(self):
+        status = self.chosen(("playout_not_advancing", {"phase": "end"}, "info", 1),
+                             ("late_pending", {}, "warning", 5),
+                             ("playout_not_advancing", {"phase": "ongoing", "ongoing_s": 90}, "warning", 10))
+        self.assertEqual(status["root_cause"], "Late Pending")
+
+    def test_a_red_nobody_refreshes_does_not_outrank_a_later_warning(self):
+        status = self.chosen(("late_pending", {}, "warning", 5),
+                             ("playout_not_advancing", {"phase": "ongoing", "ongoing_s": 90}, "warning", listener.ONGOING_FRESH_SECONDS + 5))
+        self.assertEqual(status["root_cause"], "Late Pending")
+
+    def test_a_stale_critical_of_an_unjudged_name_does_not_outrank_either(self):
+        # Such a name stays critical at any age on its own, so only the freshness guard stops it from speaking over every later warning.
+        status = self.chosen(("late_pending", {}, "warning", 5),
+                             ("disk_fault", {"phase": "ongoing"}, "critical", listener.ONGOING_FRESH_SECONDS + 5))
+        self.assertEqual(status["root_cause"], "Late Pending")
+
+    def test_a_one_off_critical_is_still_replaced_by_a_later_warning(self):
+        status = self.chosen(("late_pending", {}, "warning", 5), ("disk_fault", {}, "critical", 10))
+        self.assertEqual(status["root_cause"], "Late Pending")
+
+    def test_an_older_report_of_the_same_fault_does_not_outrank_its_newer_refresh(self):
+        status = self.chosen(("late_pending", {}, "warning", 1),
+                             ("playout_not_advancing", {"phase": "ongoing", "ongoing_s": 15}, "warning", 5),
+                             ("playout_not_advancing", {"phase": "ongoing", "ongoing_s": 90}, "warning", 40))
+        self.assertEqual(status["root_cause"], "Late Pending")
+
+
 class MediaActiveIdleTests(unittest.TestCase):
     """SITE-B's detector (v0.7.0) can say whether a player has decoded media in the last 15 seconds: `media_active`. At midnight a FileBlock hour can play a clip for
     many minutes while Insta's playlist names nothing, and the 10 minute idle rule went red on a channel that was on air (2026-11-09 00:00). While `media_active` is the
@@ -4441,7 +4576,7 @@ class VisitorKeyTests(unittest.TestCase):
 
     def test_cloudflare_headers_from_a_peer_outside_the_tunnels_network_are_not_believed(self):
         # The audit's concern: someone who reaches port 8420 directly could write CF-Connecting-IP himself and look like any number of visitors.
-        for peer in ("192.168.7.50", "100.100.60.12", "8.8.8.8", "203.0.113.9", None, "", "not-an-address"):
+        for peer in ("192.168.7.50", "100.64.0.12", "8.8.8.8", "203.0.113.9", None, "", "not-an-address"):
             with self.subTest(peer=peer):
                 self.assertEqual(self.key({"CF-Connecting-IP": "198.51.100.23", "CF-Ray": "x"}, peer), "peer:" + (peer or "unknown"))
 

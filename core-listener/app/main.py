@@ -2987,7 +2987,12 @@ def _endpoint_events(events: list[dict], endpoint: dict) -> list[dict]:
 
 
 def _latest_endpoint_status_event(events: list[dict], now: datetime) -> tuple[Optional[dict], Optional[dict]]:
+    """The event that speaks for a tile, from `events` newest first: the newest one with a status, except that a fault still being reported as critical
+    outranks a later warning. Without that exception one "late item" note between two refreshes of a stopped playout turned the tile yellow, logged a
+    false recovery and mailed the same stop a second time."""
     closed_types: set[str] = set()
+    seen_types: set[str] = set()
+    newest_warning: tuple[Optional[dict], Optional[dict]] = (None, None)
     for event in events:
         event_type = str(event.get("event_type", "")).lower()
         if event_type in INTERNAL_STATUS_EVENT_TYPES:
@@ -2999,10 +3004,21 @@ def _latest_endpoint_status_event(events: list[dict], now: datetime) -> tuple[Op
             continue
         if event_type in closed_types:
             continue
+        # Only the newest report of a fault describes it now: an older, longer spell must not speak over its own refresh.
+        newest_of_type = event_type not in seen_types
+        seen_types.add(event_type)
         status = _event_status(event, now)
-        if status:
-            return event, status
-    return None, None
+        if not status:
+            continue
+        if newest_warning[0] is None:
+            if status["level"] == "critical":
+                return event, status
+            newest_warning = (event, status)
+        elif status["level"] == "critical" and newest_of_type and phase == "ongoing":
+            age = _age_seconds(event.get("timestamp_utc"), now)
+            if age is not None and age <= ONGOING_FRESH_SECONDS:      # a red nobody refreshes is no longer known to be true
+                return event, status
+    return newest_warning
 
 
 def _heartbeat_status(source: Optional[dict], now: datetime) -> dict:
