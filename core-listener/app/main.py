@@ -71,6 +71,7 @@ from app.guard import (STATUS_PER_MINUTE, STREAMS_PER_VISITOR, AuthLog, KeyConfi
 from app.standby import (HealthConfig, HealthInputs, CoreWatch, WatchConfig, assess_health, parse_expect_copies, parse_probe_url, parse_role, standdown_notice,
                          summarize_problems, takeover_notice)
 from app.telemetry import SAMPLE_SECONDS, HeartbeatCounter, SystemSampler, fleet_counters
+from app.words import plural
 from app import control, control_access, control_login, encoder_feed, encoders, maintenance, matrix, output_check, staff, staff_pages, site_c_feed, zixi_feed, zowie_feed
 
 _ICON_DIR = Path(__file__).resolve().parent / "static_icons"
@@ -790,6 +791,8 @@ def init_db() -> None:
                 last_email_key TEXT
             )"""
         )
+        if "last_email_utc" not in [r[1] for r in conn.execute("PRAGMA table_info(endpoint_alerts)").fetchall()]:
+            conn.execute("ALTER TABLE endpoint_alerts ADD COLUMN last_email_utc TEXT")      # the reminder clock (2026-12-22)
         # Maintenance mode (maintenance.py): one row per playout that was ever switched, with when it was last changed so the two nodes can agree.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS maintenance (
@@ -873,7 +876,7 @@ _KIND_COLORS = {
     "instances restored": _GREEN,
     "heartbeat lost": _ORANGE,
     "instance missing": _ORANGE,
-    "critical": _RED, "major": _ORANGE, "warning": _ORANGE,
+    "critical": _RED, "still critical": _RED, "major": _ORANGE, "warning": _ORANGE,
     "info": _YELLOW, "informational": _YELLOW, "minor": _YELLOW,
 }
 
@@ -1015,11 +1018,13 @@ def send_alert_email(source_id: str, kind: str, summary: str, rows: list[tuple[s
 
 # Policy (the owner, 2026-10-11): email only when something is CRITICAL. The green "recovered" and "restored" notices are still recorded
 # as events (the dashboard shows them) but are not mailed unless this is switched on.
+# Policy (the owner, 2026-12-22): a red alarm that stays red is mailed again this often.
+ALERT_REMINDER_MINUTES = 20
 EMAIL_RECOVERY_NOTICES = os.environ.get("WATCHDOG_EMAIL_RECOVERY_NOTICES", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _send_recovery_notice(source_id: str, kind: str, summary: str, rows: list[tuple[str, str]]) -> None:
-    """The "all clear" emails. Off by default: a critical alarm is mailed once when it turns critical, and nothing else is."""
+    """The "all clear" emails. Off by default: a critical alarm is mailed when it turns critical and again every ALERT_REMINDER_MINUTES while it stays red, and nothing else is."""
     if not EMAIL_RECOVERY_NOTICES:
         logger.info("[recovery-notice] not mailed (red-only email policy): %s %s", source_id, kind)
         return
@@ -3528,7 +3533,8 @@ def _sync_endpoint_alerts_locked(conn: sqlite3.Connection, endpoints: list[dict]
                      alert_level = excluded.alert_level,
                      root_cause = excluded.root_cause,
                      state_changed_utc = excluded.state_changed_utc,
-                     last_email_key = CASE WHEN excluded.alert_level = 'critical' THEN endpoint_alerts.last_email_key ELSE NULL END
+                     last_email_key = CASE WHEN excluded.alert_level = 'critical' THEN endpoint_alerts.last_email_key ELSE NULL END,
+                     last_email_utc = CASE WHEN excluded.alert_level = 'critical' THEN endpoint_alerts.last_email_utc ELSE NULL END
                 """,
                 (endpoint["endpoint_id"], endpoint["status_level"], endpoint["root_cause"], now_iso, None),
             )
@@ -3540,19 +3546,34 @@ def _sync_endpoint_alerts_locked(conn: sqlite3.Connection, endpoints: list[dict]
                 "status": endpoint["status_label"],
                 "message": endpoint["status_detail"],
             }), "critical")
-            conn.execute("UPDATE endpoint_alerts SET last_email_key = ? WHERE endpoint_id = ?", (email_key, endpoint["endpoint_id"]))
+            conn.execute("UPDATE endpoint_alerts SET last_email_key = ?, last_email_utc = ? WHERE endpoint_id = ?", (email_key, now_iso, endpoint["endpoint_id"]))
             emails.append(endpoint)
+        elif endpoint["status_level"] == "critical" and old and old.get("last_email_key"):
+            # Still the red that was mailed, also when it is now held or has changed to a cause that is not mailed by itself. A red never mailed gets no reminder.
+            if _reminder_due_locked(conn, endpoint["endpoint_id"], old.get("last_email_utc"), now_iso):
+                emails.append({**endpoint, "reminder": True})
     return emails
+
+
+def _reminder_due_locked(conn: sqlite3.Connection, endpoint_id: str, last_utc: Optional[str], now_iso: str) -> bool:
+    """True, and the clock restarted, when the last mail of this red alarm is ALERT_REMINDER_MINUTES old. No event is written: it is the same alarm, already on record.
+    A red with no clock yet (red since before this column existed) starts its clock now, so a deploy never sends a burst. Caller must hold `_db_lock`."""
+    if last_utc and (datetime.fromisoformat(now_iso) - datetime.fromisoformat(last_utc)).total_seconds() < ALERT_REMINDER_MINUTES * 60:
+        return False
+    conn.execute("UPDATE endpoint_alerts SET last_email_utc = ? WHERE endpoint_id = ?", (now_iso, endpoint_id))
+    return bool(last_utc)
 
 
 def _send_endpoint_critical_email(endpoint: dict) -> None:
     """Blocking (SMTP), so async callers run it with asyncio.to_thread. The subject and first rows
     name the playout itself and its explicit root cause, so the mail is actionable unopened."""
+    reminder = bool(endpoint.get("reminder"))
+    again = [("Reminder", f"Still red. Sent every {plural(ALERT_REMINDER_MINUTES, 'minute')} until it clears.")] if reminder else []
     send_alert_email(
         endpoint["display_name"],
-        "CRITICAL",
+        "STILL CRITICAL" if reminder else "CRITICAL",
         f"{endpoint['display_name']}: {endpoint['root_cause']}",
-        [
+        again + [
             ("Playout Name", endpoint["display_name"]),
             ("Root Cause", endpoint["root_cause"]),
             ("Status", endpoint["status_label"]),
@@ -3564,10 +3585,11 @@ def _send_endpoint_critical_email(endpoint: dict) -> None:
         ],
         subject_extra=endpoint["root_cause"],
     )
-    send_push_notice(
-        f"Watchdog: {endpoint['display_name']} CRITICAL",
-        f"{endpoint['root_cause']}. Now playing: {endpoint['now_playing']['title']}",
-    )
+    if not reminder:      # reminders are e-mail only (what he asked for)
+        send_push_notice(
+            f"Watchdog: {endpoint['display_name']} CRITICAL",
+            f"{endpoint['root_cause']}. Now playing: {endpoint['now_playing']['title']}",
+        )
 
 
 # Read-side limits: the page is public and carries a read-only key, so reads are bounded PER VISITOR on top of the
@@ -5098,7 +5120,8 @@ async def _send_red_alarm(endpoint: dict) -> None:
     try:
         await asyncio.to_thread(_send_endpoint_critical_email, endpoint)
     finally:
-        await _staff_note_failure(endpoint)
+        if not endpoint.get("reminder"):      # the same failure, already on record and assigned
+            await _staff_note_failure(endpoint)
 
 
 def _staff_limited(request) -> Optional[JSONResponse]:

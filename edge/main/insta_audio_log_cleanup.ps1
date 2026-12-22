@@ -7,7 +7,7 @@
     MAIN has no real Python (only the Windows Store stub), so it is rebuilt here with the same rules, in the same order:
       1. Refuse (exit 2) any target that is not exactly ...\Insta Playout\Diagnostics\decklink-audio.log, any link, junction or other
          reparse point on the file or its two parent folders, and anything that is not a regular file. It never deletes a folder.
-      2. Do nothing (exit 0) unless 7 days have passed since ITS OWN last delete, as recorded in the state file. The file's dates are
+      2. Do nothing (exit 0) unless 7 days (less half a day of slack) have passed since ITS OWN last delete, as recorded in the state file. The file's dates are
          useless for this: Windows "file tunnelling" gives a file re-created under the same name within 15 s the OLD creation date.
       3. Delete permanently (never the Recycle Bin). If Insta is appending at that instant, retry every 50 ms for about 2 s. If it still
          fails: exit 1, no record, and the next daily run tries again.
@@ -142,7 +142,10 @@ if ($refusal) {
 
 $lastDelete = Read-LastDelete $State
 if ($lastDelete) { $line.last_delete_utc = $lastDelete.ToString("o"); $line.next_due_utc = $lastDelete.AddDays($EveryDays).ToString("o") }
-$isDue = $Force -or (-not $lastDelete) -or (($now - $lastDelete).TotalDays -ge $EveryDays)
+# The task starts at one time each day, so the run on day 7 can come a few seconds early (an hour when the clocks change). Without
+# slack it then waits for day 8. Half a day makes that run count, and the day-6 run is still a full day short.
+$dueSlackDays = 0.5
+$isDue = $Force -or (-not $lastDelete) -or (($now - $lastDelete).TotalDays -ge ($EveryDays - $dueSlackDays))
 if (-not $isDue) {
     $line.outcome = "not_due"
     Write-RunLine $line

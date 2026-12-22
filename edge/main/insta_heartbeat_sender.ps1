@@ -1860,6 +1860,9 @@ function Get-Insta52Instances {
             $motion = Update-Insta52Motion -State $script:Insta52Track -Feed $feed -Channel $ch -Item $item -NowUtc $NowUtc
             $schedule = Get-Insta52ScheduleOnAir -Root $Root -Channel $Insta52Channels[$feed] -NowUtc $NowUtc
             if ($schedule.mode -eq "schedule") {
+                # Forget the Main Playlist measurement while the schedule runs: that file does not move for hours, so at the handover its "last movement" would be hours old and
+                # one momentary Stopped would be reported as a standstill that long (2026-12-21 00:01: 86467 s, a false red alarm).
+                $script:Insta52Track.Remove($feed)
                 # A program schedule is on air: the Main Playlist file's transport and position mean nothing (it says Stopped while its position counts), so no claim is made
                 # about motion (advancing stays null, so Core makes no pause marks) and the item is named and timed from the schedule's own playlist and the PlayLog.
                 $scheduled = $schedule.item

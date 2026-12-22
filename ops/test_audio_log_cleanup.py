@@ -101,6 +101,21 @@ class AudioLogCleanupTests(unittest.TestCase):
         self.assertEqual((code, line["outcome"]), (0, "deleted"), err)
         self.assertFalse(self.target.exists())
 
+    def test_the_seventh_daily_run_deletes_though_it_starts_a_little_early(self):
+        # The task runs at one time each day, so on day 7 it can start seconds before (an hour, when the clocks change) a full 7 days.
+        for short_of_seven in (5 / 86400, 1 / 24):
+            self.write_log()
+            self.record_delete(days_ago=7 - short_of_seven)
+            code, line, _, err = self.run_cleaner()
+            self.assertEqual((code, line["outcome"]), (0, "deleted"), err)
+
+    def test_the_sixth_daily_run_still_leaves_the_log_alone(self):
+        self.write_log()
+        self.record_delete(days_ago=6.01)
+        code, line, _, err = self.run_cleaner()
+        self.assertEqual((code, line["outcome"]), (0, "not_due"), err)
+        self.assertTrue(self.target.exists())
+
     def test_force_deletes_even_when_not_due(self):
         self.write_log()
         self.record_delete(days_ago=1)

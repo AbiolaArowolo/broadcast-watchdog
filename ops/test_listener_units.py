@@ -1785,6 +1785,117 @@ class CriticalEmailTests(unittest.TestCase):
         self.assertIn("Paused/Frozen > 60s", decoded)
 
 
+class RedReminderTests(unittest.TestCase):
+    """His instruction, 2026-12-22: an alarm that stays red is mailed again every 20 minutes."""
+
+    T0 = datetime(2026, 12, 22, 5, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_path = listener.DB_PATH
+        listener.DB_PATH = Path(self.tmp.name) / "watchdog.db"
+        listener.init_db()
+
+    def tearDown(self):
+        listener.DB_PATH = self.saved_path
+        self.tmp.cleanup()
+
+    def endpoint(self, level="critical", cause="Playout Frozen", eligible=True):
+        return {"endpoint_id": "MAIN-USA", "source_id": "MAIN", "display_name": "MAIN - USA", "status_level": level,
+                "status_label": "Critical Alarm", "status_detail": "x", "root_cause": cause, "email_eligible": eligible,
+                "now_playing": {"title": "Some Show.mp4"}, "pid_text": "engine 200"}
+
+    def sync(self, minutes, **state):
+        with listener.db() as conn:
+            return listener._sync_endpoint_alerts_locked(conn, [self.endpoint(**state)], (self.T0 + timedelta(minutes=minutes)).isoformat())
+
+    def flags(self, mails):
+        return [bool(mail.get("reminder")) for mail in mails]
+
+    def test_one_mail_when_it_turns_red_then_a_reminder_every_twenty_minutes(self):
+        self.assertEqual(self.flags(self.sync(0)), [False])
+        self.assertEqual(self.sync(19.9), [])
+        self.assertEqual(self.flags(self.sync(20)), [True])
+        self.assertEqual(self.sync(21), [])
+        self.assertEqual(self.flags(self.sync(40)), [True])
+
+    def test_a_reminder_is_not_a_new_alarm_on_record(self):
+        for minute in (0, 20, 40):
+            self.sync(minute)
+        with listener.db() as conn:
+            recorded = conn.execute("SELECT COUNT(*) FROM events WHERE event_type = 'endpoint_critical'").fetchone()[0]
+        self.assertEqual(recorded, 1)
+
+    def test_a_held_alarm_is_still_reminded(self):
+        self.sync(0)
+        self.assertEqual(self.flags(self.sync(20, eligible=False)), [True])
+
+    def test_a_red_that_was_never_mailed_gets_no_reminder(self):
+        for minute in (0, 20, 40):
+            self.assertEqual(self.sync(minute, cause="Heartbeat Missing", eligible=False), [])
+
+    def test_reminders_stop_when_it_is_no_longer_red_and_a_new_red_is_a_first_mail(self):
+        for level in ("healthy", "warning", "maintenance"):
+            self.sync(0)
+            self.sync(5, level=level, cause="Normal", eligible=False)
+            self.assertEqual(self.sync(25, level=level, cause="Normal", eligible=False), [], level)
+            self.assertEqual(self.flags(self.sync(30)), [False], level)
+            self.sync(31, level="healthy", cause="Normal", eligible=False)
+
+    def test_an_alarm_already_red_at_the_upgrade_starts_its_clock_without_a_burst(self):
+        self.sync(0)
+        with listener.db() as conn:
+            conn.execute("UPDATE endpoint_alerts SET last_email_utc = NULL")
+        self.assertEqual(self.sync(60), [])
+        self.assertEqual(self.sync(79), [])
+        self.assertEqual(self.flags(self.sync(80)), [True])
+
+    def test_an_old_database_gains_the_clock_column(self):
+        with listener.db() as conn:
+            conn.execute("DROP TABLE endpoint_alerts")
+            conn.execute("CREATE TABLE endpoint_alerts (endpoint_id TEXT PRIMARY KEY, alert_level TEXT NOT NULL, root_cause TEXT, "
+                         "state_changed_utc TEXT NOT NULL, last_email_key TEXT)")
+        listener.init_db()
+        with listener.db() as conn:
+            self.assertIn("last_email_utc", [row[1] for row in conn.execute("PRAGMA table_info(endpoint_alerts)")])
+
+    def deliver(self, endpoint):
+        import asyncio
+        sent = {"mail": [], "push": [], "staff": []}
+        saved = (listener.send_alert_email, listener.send_push_notice, listener._staff_note_failure)
+
+        async def note(item):
+            sent["staff"].append(item)
+
+        listener.send_alert_email = lambda *args, **kwargs: sent["mail"].append(args)
+        listener.send_push_notice = lambda *args, **kwargs: sent["push"].append(args)
+        listener._staff_note_failure = note
+        try:
+            asyncio.run(listener._send_red_alarm(endpoint))
+        finally:
+            listener.send_alert_email, listener.send_push_notice, listener._staff_note_failure = saved
+        return sent
+
+    def test_a_reminder_is_mail_only_and_assigns_nobody_again(self):
+        first = self.deliver(self.endpoint())
+        self.assertEqual((len(first["mail"]), len(first["push"]), len(first["staff"])), (1, 1, 1))
+        again = self.deliver({**self.endpoint(), "reminder": True})
+        self.assertEqual((len(again["mail"]), len(again["push"]), len(again["staff"])), (1, 0, 0))
+        self.assertEqual(again["mail"][0][1], "STILL CRITICAL")
+        self.assertEqual(listener._KIND_COLORS["still critical"], listener._KIND_COLORS["critical"])
+
+    def test_the_reminder_line_counts_its_minutes_in_grammar(self):
+        saved = listener.ALERT_REMINDER_MINUTES
+        try:
+            for minutes, words in ((1, "every 1 minute "), (20, "every 20 minutes ")):
+                listener.ALERT_REMINDER_MINUTES = minutes
+                rows = dict(self.deliver({**self.endpoint(), "reminder": True})["mail"][0][3])
+                self.assertIn(words, rows["Reminder"])
+        finally:
+            listener.ALERT_REMINDER_MINUTES = saved
+
+
 class OfflineAssetTests(unittest.TestCase):
     def test_service_worker_keeps_the_placeholder_and_the_page_shells_and_nothing_else(self):
         # 2026-10-13: the worker used to keep ONLY the offline placeholder, and abandoned any page load slower than 6 s, so a weak or ship
